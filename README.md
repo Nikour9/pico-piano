@@ -136,6 +136,10 @@ The board also shows up as a serial port. Send these with `scripts\serial.ps1 -S
 The key-matrix probe (`scripts\flash.ps1 probe`) has its own: `i` status, `d` dump presses, `c` clear, `z` ignore contacts
 closed right now, `B` bootloader.
 
+## Licence
+[MIT](LICENSE). The distance sensor's start-up sequence keeps its original terms, in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
 ## Credits
 - Hammer noise in the piano samples: [FreePats](https://freepats.zenvoid.org/) Upright Piano KW, CC0.
 - VL53L0X start-up sequence: STMicroelectronics' API, as published in
