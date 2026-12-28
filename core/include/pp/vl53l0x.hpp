@@ -5,7 +5,7 @@
 // sensor therefore costs the caller nothing: the driver resets the bus and tries again.
 //
 // The start-up sequence and its unexplained register values are ST's, as published in
-// their API and in Pololu's VL53L0X library.
+// their API and in Pololu's VL53L0X library. Their terms are in THIRD-PARTY-NOTICES.md.
 //
 // Bus must provide:
 //   void start(const std::uint8_t* out, std::size_t out_count, std::size_t in_count);
