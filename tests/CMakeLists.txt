@@ -1,0 +1,20 @@
+function(pp_test name)
+  add_executable(test_${name} test_${name}.cpp)
+  target_link_libraries(test_${name} PRIVATE pp_core)
+  target_compile_options(test_${name} PRIVATE -Wall -Wextra -Wconversion -Werror
+                         -fsanitize=undefined -fsanitize-trap=undefined)
+  target_link_options(test_${name} PRIVATE -static)  # never pick up another toolchain's DLLs
+  add_test(NAME ${name} COMMAND test_${name} ${ARGN})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+endfunction()
+
+pp_test(contact_probe)
+pp_test(keymap "${PROJECT_SOURCE_DIR}/data/matrix-capture.txt")
+pp_test(controls)
+pp_test(distance)
+pp_test(theremin)
+target_link_libraries(test_theremin PRIVATE pp_synth)
+pp_test(synth)
+target_link_libraries(test_synth PRIVATE pp_synth)
+pp_test(sampler)
+target_link_libraries(test_sampler PRIVATE pp_synth)

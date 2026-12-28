@@ -1,0 +1,32 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "host",
+      "displayName": "PC tests",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/host",
+      "cacheVariables": { "PP_TARGET": "host", "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_CXX_COMPILER": "g++" }
+    },
+    {
+      "name": "firmware",
+      "displayName": "RP2040 firmware",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/firmware",
+      "cacheVariables": {
+        "PP_TARGET": "firmware",
+        "CMAKE_BUILD_TYPE": "Release",
+        "PICO_BOARD": "vcc-gnd_yd-rp2040_4m",
+        "PICO_SDK_PATH": "${sourceDir}/.tools/pico-sdk",
+        "PICOTOOL_FETCH_FROM_GIT_PATH": "${sourceDir}/.tools/picotool"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "host", "configurePreset": "host" },
+    { "name": "firmware", "configurePreset": "firmware" }
+  ],
+  "testPresets": [
+    { "name": "host", "configurePreset": "host", "output": { "outputOnFailure": true } }
+  ]
+}

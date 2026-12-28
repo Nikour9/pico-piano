@@ -1,0 +1,16 @@
+.tools/
+build/
+listening/
+__pycache__/
+
+# Recordings are for measuring and listening only, never committed
+*.flac
+*.wav
+*.mp3
+
+# Local settings and secrets
+.claude/
+.vscode/
+.env*
+*.pem
+*.key

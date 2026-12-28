@@ -1,0 +1,145 @@
+# pico-piano
+
+New firmware that turns the keyboard of a 1980s Casio MT-68 into a standalone instrument and USB-MIDI
+controller, using a Raspberry Pi RP2040 board. Written in C++20 on the Pico SDK, with two goals: it must
+never crackle, hang or leave a note stuck, and it must respond at once.
+
+- **49 keys, 16 notes at once**, with keys scanned 2,000 times a second
+- **Three sounds:** Piano (samples built from a string model and real hammer noise), Theremin and Organ
+- **A hand in the air as a controller:** a distance sensor is the Piano's sustain pedal and slides the
+  Theremin's notes and chords by up to an octave
+- **USB-MIDI both ways**, including sustain pedal and pitch bend
+- **Recovers by itself:** a watchdog covers both cores, and a missing or faulty sensor never stops the music
+
+| Measured on the board | |
+|---|---|
+| 16 piano notes at once | 32% of the audio core |
+| Missed audio blocks under that load | 0 |
+| Longest wait from a key event to its audio being rendered | about 1.3 ms |
+| Distance readings | 59 per second |
+
+**Status:** work in progress. Still to come: Electric Piano, Synth and Bell sounds, saved settings, and a long soak test.
+
+## Playing it
+
+**GP13 button**
+
+| Action | Result |
+|---|---|
+| Tap | Next sound: Piano, Theremin, Organ. Each has its own chime |
+| Hold, and press the top key | Volume up |
+| Hold, and press the key just below it | Volume down |
+| Hold for 1 s | Panic: silence everything |
+
+**Piano.** A hand closer than 25 cm holds the sustain pedal down. It comes up beyond 30 cm, or when the hand leaves.
+
+**Theremin**
+- Every held key sounds, with or without a hand. A hand slides them all up together, by an octave at 6 cm.
+- From 36 cm out to the edge at 42-44 cm they play exactly as they are, without vibrato.
+- A hand without keys plays the last note or chord again. Before any key, that is middle C.
+- Holding the hand still brings in a gentle vibrato. Taking it away fades out whatever no key is holding.
+- Over USB it is the held notes plus pitch bend, with the bend range set to 12 semitones.
+
+## Hardware
+
+| Part | Connection |
+|---|---|
+| YD-RP2040 board | 4 MB flash. Check yours: this one was described as 16 MB, but its chip (Fudan Micro, ID `a1 40 16`) is 4 MB |
+| MT-68 keybed, 9 x 12 matrix with diodes | Rows GP21, 20, 1, 2, 0, 4, 3, 5, 6. Columns GP22, 16, 17, 15, 14, 12 for the first three rows, GP7-12 for the rest |
+| MAX98357A I2S amplifier and the original speaker | BCLK GP26, LRC GP27, DIN GP28 |
+| VL53L0X distance sensor | SDA GP18, SCL GP19 |
+| Button to ground | GP13 |
+
+The keys have one contact each, so they cannot sense how hard they are pressed.
+
+## Building
+
+The scripts are for Windows PowerShell. You need Git, CMake, Ninja, Python 3 and a recent MinGW-w64 `g++` on the PATH.
+The RP2040 tools go into `.tools/`, which is not tracked:
+
+1. Get the Pico SDK with TinyUSB:
+   ```powershell
+   git clone --branch 2.3.1 --depth 1 https://github.com/raspberrypi/pico-sdk .tools/pico-sdk
+   git -C .tools/pico-sdk submodule update --init --depth 1 lib/tinyusb
+   ```
+2. Unpack the [Arm GNU Toolchain](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads) 14.2.rel1
+   (`arm-none-eabi`) into `.tools/arm`, so that `.tools/arm/bin/arm-none-eabi-gcc.exe` exists.
+
+| Command | What it does |
+|---|---|
+| `scripts\build.ps1 host` | Build and run the PC tests |
+| `scripts\build.ps1 firmware` | Build the firmware |
+| `scripts\flash.ps1` | Flash it over USB, no BOOT button needed |
+| `scripts\midi_check.ps1` | Test keys, pedal, theremin and USB-MIDI on the connected board |
+| `scripts\buzz_test.ps1` | Play test chords from the PC to locate a buzz |
+| `scripts\serial.ps1 -Send i` | Send a console command and print the reply |
+
+The first time, or if the board stops responding, hold BOOT while plugging it in, then run the flash script.
+
+### The piano samples
+The piano needs its own sample bank, flashed once. Without it the instrument still works, with Theremin and Organ.
+Building it also needs numpy and ffmpeg. Unpack the
+[FreePats Upright Piano KW](https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html) (SFZ+FLAC, CC0) into
+`.tools/samples/kw/`, then:
+
+```powershell
+python tools/piano/bank.py rich build/piano/rich.bin
+scripts\flash.ps1 build\piano\rich.uf2
+```
+
+`tools/piano/recipes/` holds the variants that were compared; `rich` was picked by ear. `tools/piano/measure.py` compares
+a bank with the [target sound](docs/piano-target.md), and `tools/render` plays a score through the real synth engine into
+a WAV, so a sound can be judged on the PC:
+
+```powershell
+python tools/piano/demo_score.py build/piano/demo.txt
+build\host\tools\render\render.exe build/piano/rich.bin build/piano/demo.txt build/piano/demo.wav 55
+```
+
+## How it works
+
+- **Core 1 only renders audio**, at 48 kHz in blocks of 64 samples. Two DMA channels feed the I2S output without interrupts.
+- **Core 0 does everything else:** keys, button, sensor, USB, console and watchdog. The cores talk through a lock-free queue.
+- **Everything runs from RAM**, with no heap use after start-up. Only the piano samples are read from flash.
+- **The sensor driver never waits.** It is one coroutine that starts each transfer and returns, and it resets the bus and
+  retries after a fault.
+- **MIDI out sends the difference** between what should sound and what the PC was told, so a stalled PC cannot leave a note stuck.
+
+| Folder | Contents |
+|---|---|
+| `core/` | Portable code: synth, key map, hand tracking, sensor driver, MIDI. Tested on the PC |
+| `firmware/piano/` | The instrument |
+| `firmware/probe/` | A tool that records key contacts, used to work out the key matrix |
+| `tests/` | PC tests, built to stop on any arithmetic overflow |
+| `tools/` | Piano sample tools and the offline renderer |
+| `data/` | Key presses recorded from the real keybed; a test checks the key map against them |
+| `docs/` | [Target piano sound](docs/piano-target.md), [fixing a speaker buzz](docs/speaker-buzz.md) |
+
+| Flash offset | Contents |
+|---|---|
+| 0 | Firmware |
+| 256 KB | Piano sample bank, up to 3.7 MB, checked by CRC at every start |
+| 4032 KB | Reserved for settings (64 KB) |
+
+### Console
+The board also shows up as a serial port. Send these with `scripts\serial.ps1 -Send <command>`.
+
+| Command | What it does | Command | What it does |
+|---|---|---|---|
+| `i` | Status | `l` | Load test: 16 notes for 1 s |
+| `r` | Reset peak figures | `d100` | Print 100 sensor readings |
+| `v0` to `v100` | Volume | `x210` | Pretend a hand is at 210 mm for 1 s |
+| `k60 64 67` | Press those keys briefly | `p` | Panic |
+| `s` | Next sound | `W` | Hang on purpose, to test the watchdog |
+| `h1`, `h0` | Sustain pedal down, up | `B` | Bootloader |
+
+The key-matrix probe (`scripts\flash.ps1 probe`) has its own: `i` status, `d` dump presses, `c` clear, `z` ignore contacts
+closed right now, `B` bootloader.
+
+## Credits
+- Hammer noise in the piano samples: [FreePats](https://freepats.zenvoid.org/) Upright Piano KW, CC0.
+- VL53L0X start-up sequence: STMicroelectronics' API, as published in
+  [Pololu's VL53L0X library](https://github.com/pololu/vl53l0x-arduino).
+- [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) and [TinyUSB](https://github.com/hathach/tinyusb).
+
+The USB ID 1209:0001 is a [pid.codes](https://pid.codes/) test ID. It is fine for a one-off, but a product needs its own.

@@ -1,0 +1,16 @@
+; I2S transmitter, 16 bits per channel, 5 cycles per bit.
+; Side-set bit 0 is BCLK (GP26), bit 1 is LRCLK (GP27). Data changes while BCLK is
+; low and the amplifier samples it on the rising edge.
+.program i2s_tx
+.side_set 2
+left_loop:
+    out pins, 1             side 0b00 [2]
+    jmp x-- left_loop       side 0b01 [1]
+    out pins, 1             side 0b10 [2]   ; LRCLK changes one bit early, as I2S requires
+    set x, 14               side 0b11 [1]
+right_loop:
+    out pins, 1             side 0b10 [2]
+    jmp x-- right_loop      side 0b11 [1]
+    out pins, 1             side 0b00 [2]
+public entry:
+    set x, 14               side 0b01 [1]
