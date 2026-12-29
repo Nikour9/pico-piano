@@ -367,6 +367,16 @@ impl<'a> Synth<'a> {
         self.voices.iter().any(|v| v.sounding() && v.zone.is_some())
     }
 
+    /// What the next `render` will read from the bank, voice by voice, so that something faster than the
+    /// processor can fetch it ahead.
+    pub fn upcoming(&self) -> impl Iterator<Item = &'static [i16]> {
+        let bank = self.piano_bank;
+        self.voices.iter().filter(|v| v.sounding()).filter_map(move |v| {
+            let frames = ((v.phase + v.step * BLOCK_FRAMES as u32) >> 16) as usize + 2;
+            bank.as_ref()?.window::<WINDOW>(v.zone?, v.position)?.get(..frames)
+        })
+    }
+
     pub fn handle(&mut self, event: SynthEvent) {
         match event {
             SynthEvent::NoteOn { note, source } => self.note_on(note & 0x7F, source, self.sound),

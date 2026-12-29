@@ -13,7 +13,7 @@ mod saved_settings;
 use core::{pin::pin, sync::atomic::Ordering::Relaxed};
 
 use audio_out::{Audio, STATS};
-use chip::{gpio, time, usb::Usb, watchdog::Watchdog};
+use chip::{crash::Kind, gpio, time, usb::Usb, watchdog::Watchdog};
 use console::Console;
 use hand_sensor::I2cBus;
 use key_scanner::KeyScanner;
@@ -28,7 +28,11 @@ const AUDIO_STALL_MARK: u32 = 0xA0D1_0BAD;
 fn reset_reason(watchdog: &mut Watchdog) -> &'static str {
     let reason = match (watchdog.caused_restart(), watchdog.note()) {
         (true, AUDIO_STALL_MARK) => "audio-core-stall",
-        (true, _) => "main-loop-stall",
+        (true, _) => match watchdog.crash().map(|crash| crash.kind) {
+            Some(Kind::Panic) => "panic",
+            Some(Kind::Fault) => "fault",
+            _ => "main-loop-stall",
+        },
         (false, _) => "power-on",
     };
     watchdog.set_note(0);
@@ -62,26 +66,29 @@ extern "C" fn main() -> ! {
 
     let serial_number = chip.flash.unique_id;
     let flash_bytes = chip.flash.size;
-    let check_start = time::now_us();
-    let bank = piano_bank::open_checked(&chip.flash, flash_bytes, &chip.dma);
-    let bank_check_us = time::now_us().wrapping_sub(check_start);
-    let has_piano = bank.is_some();
+    chip.watchdog.feed();
+    // The settings first: they may have to clear a part of the flash, which nobody may read meanwhile.
+    let bank_area = piano_bank::area(&chip.flash);
     let settings = SavedSettings::open(chip.flash, flash_bytes);
+    let (bank, bank_check) = piano_bank::open(bank_area);
+    let has_piano = bank.is_some();
     let usb = Usb::start(chip.usb, serial_number);
     let audio = Audio::start(
         audio_out::Parts { dma: chip.dma, pio: chip.pio0, ppb: chip.ppb, psm: chip.psm, sio: chip.sio },
         bank,
     );
-    let report = StartReport { reset_reason, flash_bytes, bank_check_us, has_piano };
+    let report = StartReport { reset_reason, flash_bytes, has_piano, bank_check };
     let mut piano = Piano::new(audio, usb, keys, settings, &sensor, chip.watchdog, report);
     let mut console = Console::new();
     piano.watchdog.start(WATCHDOG_MS);
 
+    key_scanner::main_loop_lives();
     let mut last_us = time::now_us();
     let mut audio_watch = AudioWatch { blocks: 0, since_us: last_us };
     loop {
         let now_us = time::now_us();
         piano.now_us = now_us;
+        key_scanner::main_loop_lives();
         piano.max_loop_us = piano.max_loop_us.max(now_us.wrapping_sub(last_us));
         last_us = now_us;
 
@@ -90,12 +97,14 @@ extern "C" fn main() -> ! {
         piano.poll_hand(sensor.take());
         piano.poll_midi();
         console.poll(&mut piano);
+        piano.poll_bank_check();
         piano.poll_settings();
         piano.usb.poll();
         // Fed only while both cores make progress, so a stall in either one restarts the board.
         if audio_watch.stalled(now_us) {
             piano.watchdog.set_note(AUDIO_STALL_MARK);
         } else {
+            piano.watchdog.set_note(0); // it may have recovered
             piano.watchdog.feed();
         }
     }

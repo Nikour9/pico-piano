@@ -2,6 +2,7 @@
 //! parts of a program can touch the same one by accident.
 #![no_std]
 
+pub mod crash;
 pub mod flash;
 pub mod gpio;
 mod once;
@@ -47,6 +48,7 @@ pub fn start() -> Chip {
     // SAFETY: nothing runs yet that could hold one.
     unsafe { hal::sio::spinlock_reset() };
     let mut p = pac::Peripherals::take().expect("started twice");
+    let watchdog = watchdog::Watchdog::new(p.WATCHDOG);
     // A known state, except for what the running clocks and the flash still need.
     p.RESETS.reset().modify(|_, w| {
         w.adc().set_bit().busctrl().set_bit().dma().set_bit().i2c0().set_bit().i2c1().set_bit();
@@ -54,19 +56,14 @@ pub fn start() -> Chip {
         w.pwm().set_bit().rtc().set_bit().spi0().set_bit().spi1().set_bit().sysinfo().set_bit();
         w.tbman().set_bit().timer().set_bit().uart0().set_bit().uart1().set_bit()
     });
-    let usb_clock = start_clocks(
-        p.XOSC,
-        p.CLOCKS,
-        p.PLL_SYS,
-        p.PLL_USB,
-        &p.VREG_AND_CHIP_RESET,
-        &p.WATCHDOG,
-        &mut p.RESETS,
-    );
+    let usb_clock =
+        start_clocks(p.XOSC, p.CLOCKS, p.PLL_SYS, p.PLL_USB, &p.VREG_AND_CHIP_RESET, &mut p.RESETS);
     const ALL: u32 = 0x01FF_FFFF;
     // SAFETY: zero is a valid value: nothing is held in reset.
     p.RESETS.reset().write(|w| unsafe { w.bits(0) });
     while p.RESETS.reset_done().read().bits() & ALL != ALL {}
+    // Where both cores want the same memory in the same cycle, core 0 waits: core 1 has a deadline.
+    p.BUSCTRL.bus_priority().write(|w| w.proc1().set_bit().dma_r().set_bit().dma_w().set_bit());
 
     Chip {
         flash: flash::Flash::new(),
@@ -76,7 +73,7 @@ pub fn start() -> Chip {
             clock: usb_clock,
             resets: p.RESETS,
         },
-        watchdog: watchdog::Watchdog::new(p.WATCHDOG),
+        watchdog,
         dma: p.DMA,
         i2c1: p.I2C1,
         pio0: p.PIO0,
@@ -93,7 +90,6 @@ fn start_clocks(
     pll_sys: pac::PLL_SYS,
     pll_usb: pac::PLL_USB,
     vreg: &pac::VREG_AND_CHIP_RESET,
-    watchdog: &pac::WATCHDOG,
     resets: &mut pac::RESETS,
 ) -> UsbClock {
     // Allows 64 ms for the crystal: on clone boards it is often slow to start.
@@ -110,9 +106,9 @@ fn start_clocks(
         cortex_m::asm::delay(CRYSTAL_HZ / 1000); // at least 1 ms
     }
     clocks.init_default(&crystal, &pll_sys, &pll_usb).expect("clocks");
-    // One tick per microsecond, for the timer and the watchdog.
-    // SAFETY: 12 fits the divider's 9 bits.
-    watchdog.tick().write(|w| unsafe { w.cycles().bits((CRYSTAL_HZ / 1_000_000) as u16).enable().set_bit() });
+    // Nothing runs from the ring oscillator now. A restart does not reset it, so put its divider back.
+    // SAFETY: nobody else uses it.
+    unsafe { (*pac::ROSC::ptr()).div().write(|w| w.bits(0xAA0 + 16)) };
     clocks.usb_clock
 }
 
@@ -120,13 +116,4 @@ fn start_clocks(
 pub fn bootloader() -> ! {
     watchdog::disable();
     hal::rom_data::reset_to_usb_boot(0, 0)
-}
-
-/// Nothing sensible is left to do, and nobody to tell. Once the main loop has started the watchdog, it
-/// restarts the board.
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        cortex_m::asm::nop();
-    }
 }

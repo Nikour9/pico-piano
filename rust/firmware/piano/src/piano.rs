@@ -17,6 +17,7 @@ use crate::{
     audio_out::Audio,
     hand_sensor::I2cBus,
     key_scanner::{KeyEvent, KeyScanner},
+    piano_bank,
     saved_settings::SavedSettings,
 };
 
@@ -27,8 +28,8 @@ const QUIETEST_START: u8 = 10;
 pub struct StartReport {
     pub reset_reason: &'static str,
     pub flash_bytes: u32,
-    pub bank_check_us: u32,
     pub has_piano: bool,
+    pub bank_check: piano_bank::Check,
 }
 
 pub struct Piano<'a> {
@@ -226,11 +227,22 @@ impl<'a> Piano<'a> {
         self.settings.remember(self.chosen, self.now_us);
     }
 
+    /// The piano may be played from the first moment. If its recordings turn out to be damaged, that ends.
+    pub fn poll_bank_check(&mut self) {
+        if self.report.bank_check.poll() == Some(false) {
+            self.report.has_piano = false;
+            if self.sound == Sound::Piano {
+                self.panic();
+                self.select_sound(Sound::Organ);
+            }
+        }
+    }
+
     pub fn poll_settings(&mut self) {
-        let audio = &self.audio;
-        // SAFETY: only core 1 reads the flash, and only for notes. While this runs, core 0 sends
-        // no events, so once `flash_is_free` it stays free.
-        unsafe { self.settings.poll(self.now_us, || audio.flash_is_free()) };
+        let (audio, check) = (&self.audio, &self.report.bank_check);
+        // SAFETY: apart from the bank's check, only core 1 reads the flash, and only for notes. While this
+        // runs, core 0 sends no events, so once `flash_is_free` it stays free.
+        unsafe { self.settings.poll(self.now_us, || !check.running() && audio.flash_is_free()) };
     }
 
     pub fn panic(&mut self) {

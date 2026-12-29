@@ -1,7 +1,7 @@
 //! Commands over the USB serial port, one per line. The scripts depend on the exact wording.
 use core::sync::atomic::Ordering::Relaxed;
 
-use chip::time;
+use chip::{crash::Crash, time};
 use pico_piano_core::{
     synth::{FROM_TEST, Sound, VOICE_COUNT},
     theremin::NoteSet,
@@ -193,8 +193,12 @@ fn print_status(piano: &mut Piano) {
         report.reset_reason,
         sound_name(piano.sound),
         report.flash_bytes / 1024,
-        if report.has_piano { "ok" } else { "missing" },
-        report.bank_check_us / 1000,
+        match report.has_piano {
+            _ if report.bank_check.running() => "checking",
+            true => "ok",
+            false => "missing",
+        },
+        report.bank_check.took_us / 1000,
     ));
     usb.print(format_args!(
         "audio now={now}.{now_tenths}% max={top}.{top_tenths}% missed={} blocks={} voices={} peak={} vol={}\n",
@@ -231,4 +235,13 @@ fn print_status(piano: &mut Piano) {
         settings.room(),
         settings.write_max_us(),
     ));
+    if let Some(crash) = piano.watchdog.crash() {
+        let Crash { core, exception, pc, lr, sp, place, .. } = crash;
+        let usb = &mut piano.usb;
+        usb.print(format_args!("crash core={core} exception={exception} pc={pc:#x} lr={lr:#x} sp={sp:#x}"));
+        if let Some(place) = place {
+            usb.print(format_args!(" {}:{}", place.file(), place.line()));
+        }
+        usb.print(format_args!("\n"));
+    }
 }

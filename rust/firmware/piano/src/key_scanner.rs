@@ -1,4 +1,4 @@
-//! Scans the keys from a timer interrupt: all 49 of them, 2000 times a second.
+//! Scans the keys from a timer interrupt: all 49 of them, 4000 times a second.
 use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicU32, Ordering::Relaxed, Ordering::SeqCst, compiler_fence},
@@ -12,7 +12,7 @@ use pico_piano_core::{
     spsc_queue::{Consumer, Producer, SpscQueue},
 };
 
-const SCAN_HZ: u32 = 2000;
+const SCAN_HZ: u32 = 4000;
 const TIMER: usize = 7; // a PWM slice used only as a timer; its pins stay with other functions
 const TICK_CYCLES: u32 = CPU_HZ / (SCAN_HZ * ROWS.len() as u32);
 const QUEUE: usize = 128;
@@ -89,10 +89,36 @@ impl KeyScanner {
     }
 }
 
+core::arch::global_asm!(
+    ".section .text.PWM_IRQ_WRAP, \"ax\"",
+    ".global PWM_IRQ_WRAP",
+    ".thumb_func",
+    "PWM_IRQ_WRAP:",
+    "mrs r0, msp", // what it interrupted: see `chip::crash`
+    "ldr r1, ={}",
+    "bx r1",
+    ".pool",
+    ".text",
+    sym tick,
+);
+
+/// Ticks since the main loop last came round. Starts past the limit: starting up may take longer.
+static QUIET_TICKS: AtomicU32 = AtomicU32::new(u32::MAX / 2);
+const HANG_TICKS: u32 = SCAN_HZ * ROWS.len() as u32 * 2 / 5; // 0.4 s: just before the watchdog
+
+/// Call from every turn of the main loop.
+pub fn main_loop_lives() {
+    QUIET_TICKS.store(0, Relaxed);
+}
+
 /// Each call reads the row selected last time, then selects the next one. The lines get a full
-/// 55 us to settle and the CPU never waits for them.
-#[unsafe(no_mangle)]
-extern "C" fn PWM_IRQ_WRAP() {
+/// 27 us to settle and the CPU never waits for them.
+extern "C" fn tick(frame: &[u32; 8]) {
+    let quiet = QUIET_TICKS.load(Relaxed);
+    if quiet == HANG_TICKS {
+        chip::crash::note_hang(frame);
+    }
+    QUIET_TICKS.store(quiet + 1, Relaxed);
     // SAFETY: `intr` is this interrupt's own, and only the bit written is cleared.
     unsafe { (*pac::PWM::ptr()).intr().write(|w| w.bits(1 << TIMER)) };
     // SAFETY: see `ForInterrupt`. An interrupt does not interrupt itself.

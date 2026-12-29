@@ -15,8 +15,8 @@ pub struct KeyDebouncer {
 }
 
 impl KeyDebouncer {
-    pub const PRESS_SCANS: u8 = 2; // 0.5 to 1 ms
-    pub const RELEASE_SCANS: u8 = 16; // 8 ms
+    pub const PRESS_SCANS: u8 = 2; // 0.25 to 0.5 ms, at 4000 scans a second
+    pub const RELEASE_SCANS: u8 = 32; // 8 ms
 
     pub const fn new() -> Self {
         Self { count: 0, down: false }

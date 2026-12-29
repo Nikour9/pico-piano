@@ -19,7 +19,7 @@ use pico_piano_core::{
     sample_bank::SampleBank,
     space::Space,
     spsc_queue::{Consumer, Producer, SpscQueue},
-    synth::{BLOCK_FRAMES, SAMPLE_RATE, Synth, SynthEvent},
+    synth::{BLOCK_FRAMES, SAMPLE_RATE, Synth, SynthEvent, VOICE_COUNT},
     theremin::Bend,
 };
 
@@ -91,7 +91,8 @@ impl Audio {
         }
         let (producer, consumer) = EVENTS.split();
         let Parts { dma, pio, mut ppb, mut psm, mut sio } = parts;
-        let core1 = Core1 { synth, events: consumer, taken: 0 };
+        let core1 =
+            Core1 { synth, events: consumer, taken: 0, usual: CYCLES_PER_BLOCK, fetcher: Fetcher::new(&dma) };
         Multicore::new(&mut psm, &mut ppb, &mut sio.fifo).cores()[1]
             .spawn(STACK.take().expect("one audio core"), move || core1.run(&dma, &pio))
             .expect("the second core answers");
@@ -144,7 +145,20 @@ struct Core1 {
     synth: &'static mut Synth<'static>,
     events: Consumer<'static, Timed, QUEUE>,
     taken: u32,
+    /// What the last block took, in cycles.
+    usual: u32,
+    fetcher: Fetcher,
 }
+
+// Cycles, measured on the emulated board and rounded up.
+/// A new voice in its first block, whichever sound, even in the place of a cheaper one.
+const NEW_VOICE: u32 = 13_000;
+/// Any other event.
+const EVENT: u32 = 2_500;
+/// The room waking up (29,000), and small changes from block to block.
+const RESERVE: u32 = 32_000;
+/// Rendering starts so late that this many new notes still fit.
+const NEW_NOTES: u32 = 4;
 
 impl Core1 {
     fn run(mut self, dma: &pac::DMA, pio: &pac::PIO0) -> ! {
@@ -158,12 +172,18 @@ impl Core1 {
         let mut output = Output::start(dma, pio);
         loop {
             let block = output.wait();
-            self.render(output.block(block));
+            // The later it starts, the newer the keys it hears.
+            let known = self.usual + self.usual / 8 + RESERVE;
+            let left = output.wait_until_left(block, known + NEW_NOTES * NEW_VOICE);
+            // A block begun at once has time for anything: 16 of the dearest voices starting take 76% of it.
+            let late = left < CYCLES_PER_BLOCK / 16 * 15;
+            self.render(output.block(block), if late { left.saturating_sub(known) } else { u32::MAX });
             output.check_in_time(block);
         }
     }
 
-    fn render(&mut self, block: &mut [u32; BLOCK_FRAMES]) {
+    /// `spare`: cycles for whatever is new.
+    fn render(&mut self, block: &mut [u32; BLOCK_FRAMES], mut spare: u32) {
         while FREEZE.load(Relaxed) {
             asm::nop();
         }
@@ -178,7 +198,10 @@ impl Core1 {
         // A flood from the PC is spread over several blocks, so that the sound is never late.
         const MOST_EVENTS: usize = 32;
         let mut drained = false;
-        for _ in 0..MOST_EVENTS {
+        for i in 0..MOST_EVENTS {
+            if i != 0 && spare < NEW_VOICE {
+                break; // the rest goes into the next block
+            }
             let Some(Timed { time_us, event }) = self.events.pop() else {
                 drained = true;
                 break;
@@ -188,6 +211,8 @@ impl Core1 {
             }
             // A new note depends on it, and core 0 sets it before it sends the note.
             self.synth.set_bend(Bend::unpack(BEND.load(Relaxed)));
+            let starts = matches!(event, SynthEvent::NoteOn { .. } | SynthEvent::Chime(_));
+            spare = spare.saturating_sub(if starts { NEW_VOICE } else { EVENT });
             self.synth.handle(event);
             self.taken = self.taken.wrapping_add(1);
         }
@@ -199,7 +224,9 @@ impl Core1 {
         self.synth.set_bend(Bend::unpack(BEND.load(Relaxed)));
 
         let mut samples = [0i16; BLOCK_FRAMES];
+        self.fetcher.start(self.synth.upcoming());
         self.synth.render(&mut samples);
+        self.fetcher.wait(); // before the flash can count as free
         let mut peak = 0;
         for (out, sample) in block.iter_mut().zip(samples) {
             let bits = u32::from(sample as u16);
@@ -208,6 +235,7 @@ impl Core1 {
         }
 
         let cycles = begin.wrapping_sub(SYST::get_current()) & 0x00FF_FFFF; // it counts down
+        self.usual = cycles;
         STATS.last_cycles.store(cycles, Relaxed);
         raise(&STATS.max_cycles, cycles);
         raise(&STATS.peak, peak.into());
@@ -215,6 +243,74 @@ impl Core1 {
         READS_SAMPLES.store(self.synth.reads_samples(), Relaxed);
         FINISHED.store(self.taken, Release); // last: vouches for the line above
         STATS.blocks.store(STATS.blocks.load(Relaxed).wrapping_add(1), Relaxed);
+    }
+}
+
+/// Reads the recordings into the flash's cache just before the processor needs them, so it does not have
+/// to wait for the flash. If it is ever late, or wrong, only time is lost.
+struct Fetcher {
+    list: &'static mut [[u32; 2]; VOICE_COUNT + 1],
+}
+
+impl Fetcher {
+    const LISTER: usize = 2; // hands the next stretch to the other
+    const READER: usize = 3;
+
+    fn new(dma: &pac::DMA) -> Self {
+        static LIST: TakeOnce<[[u32; 2]; VOICE_COUNT + 1]> = TakeOnce::new([[0; 2]; VOICE_COUNT + 1]);
+        static SINK: AtomicU32 = AtomicU32::new(0);
+        let (lister, reader) = (dma.ch(Self::LISTER), dma.ch(Self::READER));
+        // SAFETY: the reader writes to `SINK` only, and the lister to the reader's last two registers.
+        unsafe {
+            reader.ch_write_addr().write(|w| w.bits(SINK.as_ptr() as u32));
+            reader.ch_al1_ctrl().write_with_zero(|w| {
+                // on, words, reading on; then the lister again; as fast as it goes
+                w.bits(1 | 2 << 2 | 1 << 4 | (Self::LISTER as u32) << 11 | 0x3F << 15 | 1 << 21)
+            });
+            lister.ch_write_addr().write(|w| w.bits(reader.ch_al3_trans_count().as_ptr() as u32));
+            lister.ch_trans_count().write(|w| w.bits(2));
+            lister.ch_al1_ctrl().write_with_zero(|w| {
+                // on, words, both on, round after two words written; then nothing
+                w.bits(
+                    1 | 2 << 2
+                        | 3 << 4
+                        | 3 << 6
+                        | 1 << 10
+                        | (Self::LISTER as u32) << 11
+                        | 0x3F << 15
+                        | 1 << 21,
+                )
+            });
+        }
+        Self { list: LIST.take() }
+    }
+
+    fn channels() -> (&'static pac::dma::CH, &'static pac::dma::CH) {
+        // SAFETY: these two channels belong to this struct.
+        let dma = unsafe { &*pac::DMA::ptr() };
+        (dma.ch(Self::LISTER), dma.ch(Self::READER))
+    }
+
+    fn start(&mut self, stretches: impl Iterator<Item = &'static [i16]>) {
+        let mut count = 0;
+        for (entry, stretch) in self.list.iter_mut().zip(stretches) {
+            let from = stretch.as_ptr() as u32 & !3;
+            let words = (stretch.as_ptr() as u32 + 2 * stretch.len() as u32 - from).div_ceil(4);
+            *entry = [words, from];
+            count += 1;
+        }
+        if count == 0 {
+            return;
+        }
+        self.list[count] = [0, 0]; // an address of zero ends it
+        core::hint::black_box(&mut *self.list);
+        // SAFETY: the list lasts forever.
+        Self::channels().0.ch_al3_read_addr_trig().write(|w| unsafe { w.bits(self.list.as_ptr() as u32) });
+    }
+
+    fn wait(&self) {
+        let (lister, reader) = Self::channels();
+        while lister.ch_ctrl_trig().read().busy().bit() || reader.ch_ctrl_trig().read().busy().bit() {}
     }
 }
 
@@ -291,6 +387,18 @@ impl<'a> Output<'a> {
         usize::from(self.dma.ch(0).ch_ctrl_trig().read().busy().bit())
     }
 
+    /// Waits until the other block has at most this many cycles to play, and says how many it has.
+    fn wait_until_left(&self, block: usize, cycles: u32) -> u32 {
+        const CYCLES_PER_FRAME: u32 = CPU_HZ / SAMPLE_RATE;
+        let playing = self.dma.ch(1 - block).ch_trans_count();
+        loop {
+            let left = playing.read().bits() * CYCLES_PER_FRAME;
+            if left <= cycles {
+                return left;
+            }
+        }
+    }
+
     fn block(&mut self, index: usize) -> &mut [u32; BLOCK_FRAMES] {
         &mut self.blocks[index].0
     }
@@ -351,8 +459,8 @@ fn load_i2s(pio: &pac::PIO0) {
             w.wrap_top().bits(program.program.wrap.source).wrap_bottom().bits(program.program.wrap.target)
         });
         machine.sm_shiftctrl().write(|w| {
-            // Highest bit first, a new word after 32 bits, both queues joined for output.
-            w.out_shiftdir().clear_bit().autopull().set_bit().pull_thresh().bits(0).fjoin_tx().set_bit()
+            // Highest bit first, a new word after 32 bits.
+            w.out_shiftdir().clear_bit().autopull().set_bit().pull_thresh().bits(0)
         });
         machine.sm_pinctrl().write(|w| {
             w.out_base()

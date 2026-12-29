@@ -3,6 +3,8 @@ use core::arch::global_asm;
 
 use rp2040_hal::pac;
 
+use crate::crash::crashed;
+
 /// Word-aligned, because a copy of it is also run from RAM (see `flash`).
 #[repr(C, align(4))]
 pub(crate) struct Boot2(pub [u8; 256]);
@@ -26,18 +28,11 @@ union Vector {
     empty: usize,
 }
 
-/// Interrupts nobody asked for, and faults. Doing nothing lets the watchdog, once started, restart the board.
-unsafe extern "C" fn stop() {
-    loop {
-        cortex_m::asm::nop();
-    }
-}
-
 #[used]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".vectors")]
 static VECTORS: [Vector; 48] = {
-    let mut table = [Vector { code: stop }; 48];
+    let mut table = [Vector { code: crashed }; 48];
     table[0] = Vector { empty: 0 }; // the stack is set already
     table[16 + pac::Interrupt::PWM_IRQ_WRAP as usize] = Vector { code: PWM_IRQ_WRAP };
     table
@@ -49,6 +44,19 @@ global_asm!(
     ".global reset",
     ".thumb_func",
     "reset:",
+    // The crystal needs 64 ms to settle, so start it before the copy (`start_clocks` waits for the rest).
+    "ldr r0, =0x40024000", // XOSC
+    "ldr r1, =0xAA0",      // 1 to 15 MHz
+    "str r1, [r0, #0x00]",
+    "ldr r1, =46 * 64", // in 256ths of the crystal's cycles, as rp2040-hal works it out
+    "str r1, [r0, #0x0C]",
+    "ldr r1, =0xFABAA0", // on
+    "str r1, [r0, #0x00]",
+    // Until then everything runs from the ring oscillator, about 6.5 MHz and at most 12. Divided by 2
+    // instead of 16 that is at most 96 MHz, within what the chip and the flash allow.
+    "ldr r0, =0x40060010", // ROSC divider
+    "ldr r1, =0xAA0 + 2",
+    "str r1, [r0]",
     "ldr r0, =__image_load",
     "ldr r1, =__image_start",
     "ldr r2, =__image_end",
