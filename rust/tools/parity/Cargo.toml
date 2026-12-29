@@ -1,0 +1,14 @@
+[package]
+name = "parity"
+description = "Runs the original C++ core and the Rust core side by side and stops at the first difference"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pico-piano-core = { path = "../../core" }
+
+[build-dependencies]
+cc = "1"

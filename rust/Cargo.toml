@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["core", "tools/parity"]
+# Plain `cargo test` covers what runs on a PC. The firmware has its own target: see .cargo/config.toml.
+default-members = ["core", "tools/parity"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+# Fast enough for hours of audio, with every arithmetic overflow still caught.
+[profile.dev]
+opt-level = 2
+overflow-checks = true
+debug-assertions = true
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 2

@@ -1,0 +1,7 @@
+{
+  "name": "pico-piano-emulator",
+  "private": true,
+  "type": "module",
+  "description": "Runs the real firmware image on an emulated two-core RP2040",
+  "dependencies": { "rp2040js": "1.4.4" }
+}
