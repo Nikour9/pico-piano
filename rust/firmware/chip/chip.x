@@ -2,12 +2,13 @@
    writing the flash can never delay audio or key scanning. */
 MEMORY {
   FLASH : ORIGIN = 0x10000000, LENGTH = 256K   /* the piano recordings begin right after */
-  RAM   : ORIGIN = 0x20000000, LENGTH = 256K
-  STACK : ORIGIN = 0x20040000, LENGTH = 8K     /* core 0; two banks the other core never uses */
+  RAM   : ORIGIN = 0x20000000, LENGTH = 264K
 }
 ENTRY(reset)
 EXTERN(BOOT2 VECTORS)
-__stack_top = ORIGIN(STACK) + LENGTH(STACK);
+/* Core 0's stack grows down from the end of RAM. The first 8 KB there are two banks of their own,
+   where the audio core never makes it wait. */
+__stack_top = ORIGIN(RAM) + LENGTH(RAM);
 
 SECTIONS {
   .boot2 ORIGIN(FLASH) : { KEEP(*(.boot2)) } > FLASH
@@ -36,4 +37,5 @@ SECTIONS {
 
   /DISCARD/ : { *(.ARM.exidx .ARM.exidx.*) *(.ARM.extab.*) }
 }
+ASSERT(__stack_top - __bss_end >= 32K, "too little RAM left for the stack")
 ASSERT(SIZEOF(.boot2) == 256, "the boot code must be exactly 256 bytes")

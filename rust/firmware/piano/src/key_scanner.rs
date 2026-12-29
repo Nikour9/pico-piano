@@ -55,7 +55,10 @@ impl KeyScanner {
 
         let (producer, consumer) = EVENTS.split();
         // SAFETY: the interrupt is still off, and `pwm` proves that this runs once.
-        unsafe { *SCANNER.0.get() = Some(Scanner { keys: [KeyDebouncer::new(); KEY_COUNT], row: 0, events: producer }) };
+        unsafe {
+            *SCANNER.0.get() =
+                Some(Scanner { keys: [KeyDebouncer::new(); KEY_COUNT], row: 0, events: producer })
+        };
 
         let timer = pwm.ch(TIMER);
         timer.csr().reset();

@@ -275,6 +275,8 @@ pub struct Synth<'a> {
     limiter_hold: u8,
 }
 
+// `inline(never)` below keeps the hot loops in functions of their own. Merged into one, they run out of
+// registers and every pass goes through the stack.
 impl<'a> Synth<'a> {
     /// Loudest sample the limiter lets through: 3 dB below full scale, to spare the original 1-2 W speaker.
     pub const CEILING: i32 = 23_000;
@@ -378,11 +380,11 @@ impl<'a> Synth<'a> {
 
     fn note_on(&mut self, note: u8, mut source: u8, patch: &'static Patch) {
         if patch.lead {
-            for v in self.voices.iter_mut().filter(|v| v.plays(patch) && v.stage == Stage::Release) {
+            for v in self.voices.iter_mut().filter(|v| v.stage == Stage::Release && v.plays(patch)) {
                 v.damped = true;
             }
         }
-        for v in self.voices.iter_mut().filter(|v| v.sounding() && v.note == note && v.plays(patch)) {
+        for v in self.voices.iter_mut().filter(|v| v.note == note && v.sounding() && v.plays(patch)) {
             if patch.table.is_none() {
                 // A struck string: the old sound is damped while a new strike begins.
                 source |= v.holders;
@@ -402,6 +404,7 @@ impl<'a> Synth<'a> {
         self.start_voice(note, source, patch);
     }
 
+    #[inline(never)]
     fn start_voice(&mut self, note: u8, source: u8, patch: &'static Patch) {
         // A stolen organ voice carries its phase and level into the new note, which keeps the waveform
         // continuous. Any other stolen voice is cut and its last value faded out.
@@ -423,10 +426,10 @@ impl<'a> Synth<'a> {
             v.step = NOTE_STEP[usize::from(note)] >> patch.cycles_log2;
         } else {
             let Some(zone) = self.piano_bank.as_ref().and_then(|bank| bank.zone_for(note)) else { return };
-            // Ratio of two note frequencies in Q16.
+            // Ratio of two note frequencies in Q16. One division: they are slow at this width.
+            let root = u64::from(NOTE_STEP[usize::from(zone.root_note & 0x7F)]);
             let step = (u64::from(NOTE_STEP[usize::from(note)]) << 16)
-                / u64::from(NOTE_STEP[usize::from(zone.root_note & 0x7F)])
-                / u64::from(zone.rate_divider.max(1));
+                / (root * u64::from(zone.rate_divider.max(1)));
             if step > MAX_SAMPLE_STEP {
                 return;
             }
@@ -455,7 +458,7 @@ impl<'a> Synth<'a> {
     fn note_off(&mut self, note: u8, source: u8) {
         for i in 0..VOICE_COUNT {
             let v = &mut self.voices[i];
-            if !v.sounding() || v.note != note || v.holders & source == 0 {
+            if v.note != note || v.holders & source == 0 || !v.sounding() {
                 continue;
             }
             v.holders &= !source;
@@ -468,41 +471,45 @@ impl<'a> Synth<'a> {
     /// Letting go of a lead note that a later one has replaced ends it quickly. The last note, or the
     /// last chord, is left to fade.
     fn release_voice(&mut self, index: usize) {
-        self.voices[index].stage = Stage::Release;
-        let v = self.voices[index];
+        let v = &mut self.voices[index];
+        v.stage = Stage::Release;
         if v.patch.lead {
+            let (patch, started) = (v.patch, v.started);
             self.voices[index].damped = self.voices.iter().any(|other| {
                 other.sounding()
-                    && other.plays(v.patch)
+                    && other.plays(patch)
                     && other.holders != 0
-                    && other.started.wrapping_sub(v.started) as i32 > CHORD_BLOCKS as i32
+                    && other.started.wrapping_sub(started) as i32 > CHORD_BLOCKS as i32
             });
         }
     }
 
     /// Free voice, else the quietest released one, else the oldest that only the pedal holds, else the
     /// oldest under a finger.
+    #[inline(never)]
     fn pick_voice(&self) -> usize {
-        let mut quietest: Option<usize> = None;
-        let mut pedalled: Option<usize> = None;
-        let mut oldest = 0;
-        let age = |i: usize| self.next_age.wrapping_sub(self.voices[i].age);
+        // A free voice is the usual case, and quick to find.
+        if let Some(free) = self.voices.iter().position(|v| v.stage == Stage::Idle) {
+            return free;
+        }
+        // Each candidate with its level or age.
+        let mut quietest: Option<(usize, i32)> = None;
+        let mut pedalled: Option<(usize, u32)> = None;
+        let mut oldest = (0, 0);
         for (i, v) in self.voices.iter().enumerate() {
-            match v.stage {
-                Stage::Idle => return i,
-                Stage::Release => {
-                    if quietest.is_none_or(|q| v.level < self.voices[q].level) {
-                        quietest = Some(i);
-                    }
+            let age = self.next_age.wrapping_sub(v.age);
+            if v.stage == Stage::Release {
+                if quietest.is_none_or(|(_, level)| v.level < level) {
+                    quietest = Some((i, v.level));
                 }
-                _ if v.holders == 0 && pedalled.is_none_or(|p| age(i) > age(p)) => pedalled = Some(i),
-                _ => {}
+            } else if v.holders == 0 && pedalled.is_none_or(|(_, most)| age > most) {
+                pedalled = Some((i, age));
             }
-            if age(i) > age(oldest) {
-                oldest = i;
+            if age > oldest.1 {
+                oldest = (i, age);
             }
         }
-        quietest.or(pedalled).unwrap_or(oldest)
+        quietest.map(|(i, _)| i).or(pedalled.map(|(i, _)| i)).unwrap_or(oldest.0)
     }
 
     /// The sensor reports about 60 times a second. Two smoothing stages of 9 ms, and a straight glide
@@ -528,6 +535,7 @@ impl<'a> Synth<'a> {
     }
 
     /// Organ chorus: the dry sound plus a copy whose delay sways by a quarter millisecond.
+    #[inline(never)]
     fn apply_chorus(&mut self, bus: &mut Bus) {
         const CENTRE: i32 = 72 << 16;
         const DEPTH: i32 = 12;
@@ -557,6 +565,7 @@ impl<'a> Synth<'a> {
     }
 
     /// Volume, then a 90 Hz high-pass (the speaker cannot use what is below it), then a limiter.
+    #[inline(never)]
     fn master(&mut self, bus: &mut Bus, out: &mut [i16; BLOCK_FRAMES]) {
         const HIGH_PASS_SHIFT: i32 = 7;
         const MIX_LIMIT: i32 = 260_000;
@@ -751,6 +760,7 @@ fn render_voice(v: &mut Voice, bus: &mut Bus, hand: &Hand, bank: Option<&SampleB
     }
 }
 
+#[inline(never)]
 fn render_table(v: &mut Voice, bus: &mut Bus, table: &Table, mut amp: i32, slope: i32, next_step: u32) {
     let mut step = v.step;
     let step_slope = step_slope(step, next_step);
@@ -774,6 +784,7 @@ const WINDOW: usize = 2 * BLOCK_FRAMES + 1;
 const MAX_SAMPLE_STEP: u64 = 2 << 16;
 const _: () = assert!(LOOP_OVERRUN > WINDOW);
 
+#[inline(never)]
 fn render_sample(
     v: &mut Voice,
     bus: &mut Bus,
@@ -808,6 +819,7 @@ fn render_sample(
 /// The Prisoner's instrument as three groups of partials: the fundamental, the second, and the rest.
 /// Their levels follow the pitch as measured, note by note, between G4 and D6. Below that the overtones
 /// rise instead, so a small speaker can still carry the note.
+#[inline(never)]
 fn render_partials(v: &mut Voice, bus: &mut Bus, pitch: i32, next_step: u32) {
     /// Pitch, Q16, and the level of each group, Q12.
     #[rustfmt::skip]

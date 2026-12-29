@@ -81,15 +81,16 @@ extern "C" fn main() -> ! {
     let mut audio_watch = AudioWatch { blocks: 0, since_us: last_us };
     loop {
         let now_us = time::now_us();
+        piano.now_us = now_us;
         piano.max_loop_us = piano.max_loop_us.max(now_us.wrapping_sub(last_us));
         last_us = now_us;
 
-        piano.poll_keys(now_us);
+        piano.poll_keys();
         sensor.update(sensor_script.as_mut(), now_us);
-        piano.poll_hand(now_us, sensor.take());
+        piano.poll_hand(sensor.take());
         piano.poll_midi();
         console.poll(&mut piano);
-        piano.poll_settings(now_us);
+        piano.poll_settings();
         piano.usb.poll();
         // Fed only while both cores make progress, so a stall in either one restarts the board.
         if audio_watch.stalled(now_us) {

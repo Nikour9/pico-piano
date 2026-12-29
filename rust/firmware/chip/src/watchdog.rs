@@ -53,7 +53,9 @@ impl Watchdog {
         let psm = unsafe { &*pac::PSM::ptr() };
         psm.wdsel().write(|w| unsafe { w.bits(0x0001_FFFF) }.rosc().clear_bit().xosc().clear_bit());
         let pause = reason == HUNG;
-        self.registers.ctrl().modify(|_, w| w.pause_dbg0().bit(pause).pause_dbg1().bit(pause).pause_jtag().bit(pause));
+        self.registers
+            .ctrl()
+            .modify(|_, w| w.pause_dbg0().bit(pause).pause_dbg1().bit(pause).pause_jtag().bit(pause));
         self.feed();
         self.registers.ctrl().modify(|_, w| w.enable().set_bit());
     }

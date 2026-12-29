@@ -50,8 +50,16 @@ fn pack(pages: &BTreeMap<u32, [u8; PAGE]>) -> Vec<u8> {
     const HAS_FAMILY: u32 = 0x2000;
     let mut uf2 = Vec::with_capacity(pages.len() * 512);
     for (i, (&address, page)) in pages.iter().enumerate() {
-        let head =
-            [0x0A32_4655, 0x9E5D_5157, HAS_FAMILY, address, PAGE as u32, i as u32, pages.len() as u32, RP2040];
+        let head = [
+            0x0A32_4655,
+            0x9E5D_5157,
+            HAS_FAMILY,
+            address,
+            PAGE as u32,
+            i as u32,
+            pages.len() as u32,
+            RP2040,
+        ];
         uf2.extend(head.iter().flat_map(|word| word.to_le_bytes()));
         uf2.extend(page);
         uf2.resize(i * 512 + 508, 0);

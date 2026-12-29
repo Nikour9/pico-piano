@@ -84,7 +84,8 @@ impl Usb {
 
         let UsbParts { registers, memory, clock, mut resets } = parts;
         // The board has no wire to sense the cable, but it has no other power either.
-        let bus = BUS.take().insert(UsbBusAllocator::new(UsbBus::new(registers, memory, clock, true, &mut resets)));
+        let bus =
+            BUS.take().insert(UsbBusAllocator::new(UsbBus::new(registers, memory, clock, true, &mut resets)));
         let digits = SERIAL.take();
         for (pair, byte) in digits.chunks_exact_mut(2).zip(serial_number) {
             pair[0] = b"0123456789ABCDEF"[usize::from(byte >> 4)];
@@ -94,7 +95,10 @@ impl Usb {
 
         let port = Port::new(bus);
         let device = UsbDeviceBuilder::new(bus, IDENTITY)
-            .strings(&[StringDescriptors::new(LangID::EN_US).manufacturer(MAKER).product(PRODUCT).serial_number(serial)])
+            .strings(&[StringDescriptors::new(LangID::EN_US)
+                .manufacturer(MAKER)
+                .product(PRODUCT)
+                .serial_number(serial)])
             .expect("one language")
             .composite_with_iads()
             .usb_rev(UsbRev::Usb200)
@@ -247,7 +251,12 @@ impl Port {
             open: false,
             line_coding: Self::LINE_CODING,
             bootloader_at: None,
-            console_waiting: ConsoleQueue { bytes: [0; ConsoleQueue::SIZE], first: 0, count: 0, overwrite: true },
+            console_waiting: ConsoleQueue {
+                bytes: [0; ConsoleQueue::SIZE],
+                first: 0,
+                count: 0,
+                overwrite: true,
+            },
             unfinished: false,
             midi_waiting: [[0; 4]; Self::MIDI_QUEUE],
             midi_count: 0,

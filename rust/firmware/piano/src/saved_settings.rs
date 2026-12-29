@@ -3,7 +3,9 @@ use chip::{
     flash::{Flash, PAGE_BYTES, SECTOR_BYTES, SETTINGS_AT},
     time,
 };
-use pico_piano_core::settings::{self, AREA_BYTES, RECORD_BYTES, RecordBytes, SaveTimer, Settings, SettingsStore};
+use pico_piano_core::settings::{
+    self, AREA_BYTES, RECORD_BYTES, RecordBytes, SaveTimer, Settings, SettingsStore,
+};
 
 const _: () = {
     assert!(settings::SECTOR_BYTES == SECTOR_BYTES);

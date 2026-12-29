@@ -38,6 +38,8 @@ pub struct Piano<'a> {
     pub sensor: &'a Vl53l0x<I2cBus>,
     pub watchdog: Watchdog,
     pub report: StartReport,
+    /// When this turn of the main loop began.
+    pub now_us: u32,
     pub max_loop_us: u32,
     pub key_presses: u32,
     pub volume: u8,
@@ -80,6 +82,7 @@ impl<'a> Piano<'a> {
             sensor,
             watchdog,
             report,
+            now_us: time::now_us(),
             max_loop_us: 0,
             key_presses: 0,
             volume: DEFAULT_VOLUME,
@@ -106,17 +109,18 @@ impl<'a> Piano<'a> {
 
     /// `time_us`: when the key moved, or 0.
     pub fn note(&mut self, note: u8, down: bool, source: u8, time_us: u32) {
-        let event = if down { SynthEvent::NoteOn { note, source } } else { SynthEvent::NoteOff { note, source } };
+        let event =
+            if down { SynthEvent::NoteOn { note, source } } else { SynthEvent::NoteOff { note, source } };
         self.audio.send_timed(event, time_us);
     }
 
     // ---- Keys and button ---------------------------------------------------
 
-    pub fn poll_keys(&mut self, now_us: u32) {
+    pub fn poll_keys(&mut self) {
         while let Some(event) = self.keys.pop() {
             self.on_key(event);
         }
-        match self.button.update(gpio::is_low(BUTTON_PIN), now_us) {
+        match self.button.update(gpio::is_low(BUTTON_PIN), self.now_us) {
             Some(ButtonEvent::Tap) => {
                 self.next_sound();
                 self.remember_sound();
@@ -207,20 +211,21 @@ impl<'a> Piano<'a> {
 
     // Only what the player sets with the button and keys is remembered. The console, used by the
     // test scripts, changes things until the next start.
+    // The time must be that of the main loop: a later one would be in the future for `poll_settings`.
     pub fn remember_volume(&mut self) {
         self.chosen.volume = self.volume;
-        self.settings.remember(self.chosen, time::now_us());
+        self.settings.remember(self.chosen, self.now_us);
     }
     pub fn remember_sound(&mut self) {
         self.chosen.sound = self.sound;
-        self.settings.remember(self.chosen, time::now_us());
+        self.settings.remember(self.chosen, self.now_us);
     }
 
-    pub fn poll_settings(&mut self, now_us: u32) {
+    pub fn poll_settings(&mut self) {
         let audio = &self.audio;
         // SAFETY: only core 1 reads the flash, and only for notes. While this runs, core 0 sends
         // no events, so once `flash_is_free` it stays free.
-        unsafe { self.settings.poll(now_us, || audio.flash_is_free()) };
+        unsafe { self.settings.poll(self.now_us, || audio.flash_is_free()) };
     }
 
     pub fn panic(&mut self) {
@@ -236,8 +241,9 @@ impl<'a> Piano<'a> {
 
     // ---- Hand: sustain pedal, Theremin and Prisoner ------------------------
 
-    pub fn poll_hand(&mut self, now_us: u32, reading: Option<DistanceReading>) {
+    pub fn poll_hand(&mut self, reading: Option<DistanceReading>) {
         const REFRESH_US: u32 = 5_000;
+        let now_us = self.now_us;
         let fresh = reading.is_some();
         if let Some(mut reading) = reading {
             if self.show_readings > 0 {

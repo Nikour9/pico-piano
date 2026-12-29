@@ -57,6 +57,7 @@ impl Space {
     }
 
     /// Adds the room's answer to `input` onto `out`. The block length must be even.
+    #[inline(never)]
     pub fn process<const N: usize>(&mut self, input: &[i32; N], out: &mut [i32; N]) {
         const { assert!(N.is_multiple_of(2)) };
         if input.iter().any(|&x| x != 0) {

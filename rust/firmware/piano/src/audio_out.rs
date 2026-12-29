@@ -170,14 +170,22 @@ impl Core1 {
             STATS.reset_peaks.store(false, Relaxed);
         }
 
-        while let Some(Timed { time_us, event }) = self.events.pop() {
+        // A flood from the PC is spread over several blocks, so that the sound is never late.
+        const MOST_EVENTS: usize = 32;
+        let mut drained = false;
+        for _ in 0..MOST_EVENTS {
+            let Some(Timed { time_us, event }) = self.events.pop() else {
+                drained = true;
+                break;
+            };
             if time_us != 0 {
                 raise(&STATS.max_wait_us, time::now_us().wrapping_sub(time_us));
             }
             self.synth.handle(event);
             self.taken = self.taken.wrapping_add(1);
         }
-        if LOST_EVENT.load(Acquire) {
+        // Only after the last one: a waiting note could have lost its end.
+        if drained && LOST_EVENT.load(Acquire) {
             LOST_EVENT.store(false, Release);
             self.synth.handle(SynthEvent::AllOff);
         }
@@ -241,7 +249,14 @@ impl<'a> Output<'a> {
                     const INCR_READ: u32 = 1 << 4;
                     const RING: u32 = (RING_BITS as u32) << 6;
                     let chain_to = (1 - i as u32) << 11;
-                    w.bits(EN | HIGH_PRIORITY | WORDS | INCR_READ | RING | chain_to | u32::from(DREQ_PIO0_TX0) << 15)
+                    w.bits(
+                        EN | HIGH_PRIORITY
+                            | WORDS
+                            | INCR_READ
+                            | RING
+                            | chain_to
+                            | u32::from(DREQ_PIO0_TX0) << 15,
+                    )
                 });
             }
         }
@@ -333,7 +348,14 @@ fn load_i2s(pio: &pac::PIO0) {
             w.out_shiftdir().clear_bit().autopull().set_bit().pull_thresh().bits(0).fjoin_tx().set_bit()
         });
         machine.sm_pinctrl().write(|w| {
-            w.out_base().bits(DATA_PIN).out_count().bits(1).sideset_base().bits(BCLK_PIN).sideset_count().bits(2)
+            w.out_base()
+                .bits(DATA_PIN)
+                .out_count()
+                .bits(1)
+                .sideset_base()
+                .bits(BCLK_PIN)
+                .sideset_count()
+                .bits(2)
         });
         pio.ctrl().modify(|_, w| w.sm_restart().bits(1).clkdiv_restart().bits(1));
         machine.sm_instr().write(|w| w.bits(JUMP | program.public_defines.entry as u32));

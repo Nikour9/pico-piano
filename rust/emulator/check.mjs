@@ -1,0 +1,282 @@
+// Puts a firmware through its paces on the emulated board.
+//   node check.mjs <bootrom.bin> <piano.uf2> [part...]
+// The boot ROM is Raspberry Pi's b2.bin: https://github.com/raspberrypi/pico-bootrom-rp2040/releases
+// Runs its parts side by side, one per processor. Works for the C++ firmware as well.
+import { spawn } from 'node:child_process';
+import { availableParallelism } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { Board } from './board.mjs';
+import { makeBank } from './bank.mjs';
+
+const [bootrom, uf2, ...wanted] = process.argv.slice(2);
+let failed = 0;
+function check(name, ok, got) { if (!ok) failed++; console.log(`${ok ? 'ok   ' : 'FAIL '} ${name}${ok || got === undefined ? '' : `\n      got ${typeof got === 'string' ? got : JSON.stringify(got)}`}`); }
+function same(name, got, want) { check(name, String(got) === String(want), `${got}\n      want ${want}`); }
+
+// Lets the board run until the PC's request is answered.
+async function answer(board, promise) { let result; promise.then((r) => (result = { r })); await board.until(() => result, 600); return result.r; }
+
+async function start(options = {}) {
+  const board = new Board({ bootrom, uf2: [uf2], bank: makeBank(), ...options });
+  board.record = false;
+  if (!(await board.until(() => board.usb.ready, 1500))) throw new Error(`no USB: ${board.problems.join('; ')}`);
+  await board.go(20);
+  return board;
+}
+async function state(board) {
+  const text = await board.ask('i', 8);
+  const m = text.match(/^PIANO up=(\d+)s reset=(\S+) sound=(\w+) flash=(\d+)KB bank=(\w+) check=\d+ms\naudio now=([\d.]+)% max=([\d.]+)% missed=(\d+) blocks=(\d+) voices=(\d+) peak=(\d+) vol=(\d+)\nkeys presses=(\d+) scans=(\d+) lost=(\d+) wait_max=(\d+)us loop_max=(\d+)us midi=(\w+)\nhand sensor=(\w+) errors=(\d+) restarts=(\d+) at=(-?\d+)mm pedal=(\w+)\nsettings state=(\w+) kept=(\d+\/\w+) saves=(\d+) room=(\d+) write_max=(\d+)us\n$/);
+  if (!m) throw new Error(`strange status: ${JSON.stringify(text)}`);
+  const names = 'up reset sound flash bank now max missed blocks voices peak volume presses scans lost waitMax loopMax midi sensor errors restarts at pedal state kept saves room writeMax'.split(' ');
+  return Object.fromEntries(names.map((n, i) => [n, /^-?[\d.]+$/.test(m[i + 1]) ? Number(m[i + 1]) : m[i + 1]]));
+}
+async function select(board, sound) { for (let i = 0; i < 4 && (await state(board)).sound !== sound; i++) await board.ask('s', 5); }
+const HARMLESS = /Unimplemented peripheral (write to 0xd10|write to 0x(48|5c|7c|80|84|88|8c|98): 0x0|read from 0x74|write to 0x88: 0x3)|IC_SDA_HOLD|clkDivRestart/;
+function clean(board, allow = /^$/) {
+  const left = board.problems.filter((p) => !HARMLESS.test(p) && !allow.test(p));
+  check('nothing went wrong unnoticed', left.length === 0 && !board.underruns, [...left, `${board.underruns} late samples`]);
+}
+const midi = (board) => board.usb.takeMidi().join(', ');
+
+const parts = {
+  async usb() {
+    const b = await start(), u = b.usb;
+    const text = (i) => Buffer.from(u.strings[i].slice(2)).toString('utf16le');
+    same('identity', Buffer.from(u.device).toString('hex'), '12010002ef020140091201000001010203' + '01');
+    same('interfaces', Buffer.from(u.config).toString('hex'),
+      '0902a700040100807d' + '080b000202020000' + '0904000001020200' + '04' + '0524002001' + '0524010001' + '04240206' + '0524060001' + '07058103080010' + '09040100020a000000' + '07050202400000' + '07058202400000' +
+      '090402000001010002' + '092401000109000103' + '090403000201030000' + '07240100014100' + '062402010100' + '062402020200' + '092403010301020100' + '092403020401010100' + '090503024000000000' + '0525010101' + '090583024000000000' + '0525010103');
+    same('names', [1, 2, 3, 4].map(text).join('|'), 'pico-piano|MT-68 Piano|DEADBEEF01020304|MT-68 Console');
+    same('language', u.strings[0], [4, 3, 9, 4]);
+    same('refuses what it does not have', u.windows, null);
+    same('remembers the serial settings', await answer(b, u.lineCoding(9600)) && Buffer.from(await answer(b, u.control(0xa1, 0x21, 0, 0, 7))).toString('hex'), '80250000000008');
+    same('status of the device', await answer(b, u.control(0x80, 0, 0, 0, 2)), [0, 0]);
+    // Endless text: more than the queue holds, in one go.
+    u.text = ''; u.send('i\n'.repeat(12)); await b.go(40);
+    check('a flood of commands does no harm', (u.text.match(/PIANO/g) ?? []).length >= 2 && (await state(b)).midi === 'on', u.text.length);
+    u.text = ''; u.send('x'.repeat(500) + '\nv41\n'); await b.go(20);
+    same('a far too long line is ignored', u.text.replace(/pretend.*\n/, ''), 'volume 41\n');
+    // The PC stops reading, with a program still there.
+    u.listen(false); u.text = '';
+    for (let i = 0; i < 6; i++) { u.send('i\n'); await b.go(10); }
+    for (let i = 0; i < 60; i++) u.play(0x90, 60, 100), u.play(0x80, 60, 0);
+    await b.go(40);
+    u.listen(true); await b.go(20);
+    const after = await state(b);
+    check('a PC that does not read costs nothing', after.missed === 0 && after.lost === 0 && after.loopMax < 2500, after);
+    // Packet numbering starts again when the PC says so.
+    for (const address of [0x81, 0x02, 0x82, 0x03, 0x83]) await answer(b, u.clearHalt(address));
+    same('still talks after the PC restarts the numbering', await b.ask('v42'), 'volume 42\n');
+    u.midi = []; await b.ask('k60', 230); same('and still plays', midi(b), '90 60 100, 80 60 0');
+    await answer(b, u.control(0, 9, 1, 0, 0)); same('and after it is set up again', await b.ask('v43'), 'volume 43\n');
+    const resets = u.resets; b.rp.usbCtrl.resetDevice(); await b.until(() => u.resets > resets); await b.until(() => u.ready);
+    same('and after a bus reset', await b.ask('v44'), 'volume 44\n');
+    same('names are the same', text(3), 'DEADBEEF01020304');
+    clean(b);
+  },
+  async bootloader() {
+    let b = await start();
+    b.usb.lineCoding(1200); await b.go(30);
+    check('opening the port at 1200 baud starts the bootloader', b.bootloader);
+    b = await start(); b.usb.send('B\n'); await b.go(10);
+    check('so does the command', b.bootloader);
+    clean(b);
+  },
+  async flood() {
+    const b = await start();
+    await select(b, 'prisoner'); await b.ask('l', 60); await b.ask('r', 5);
+    for (let i = 0; i < 60; i++) { b.usb.play(0x90, 40 + i, 100); b.usb.play(0x80, 40 + i, 0); }
+    await b.go(30); let s = await state(b);
+    check('a flood of notes on top of 16 voices does not hurt the sound', s.missed === 0 && s.lost === 0, s);
+    for (let i = 0; i < 1500; i++) { b.usb.play(0x90, 40 + i % 60, 100); b.usb.play(0x80, 40 + i % 60, 0); }
+    await b.go(90); await b.ask('p', 1500); s = await state(b);
+    same('and after far too many nothing keeps sounding', `${s.missed} ${s.voices}`, '0 0');
+    clean(b);
+  },
+  // The same steps and expectations as scripts/midi_check.ps1, on the real board.
+  async midi1() {
+    const b = await start();
+    await b.ask('v0'); await select(b, 'piano'); await b.go(50); midi(b);
+    await b.ask('k60', 250); same('key press reaches the PC', midi(b), '90 60 100, 80 60 0');
+    await b.ask('k84', 60); await b.ask('p', 250);
+    same('panic ends the note, then resets', midi(b), '90 84 100, 80 84 0, B0 64 0, B0 123 0, B0 120 0, E0 0 64');
+    b.usb.play(0x90, 60, 100); b.usb.play(0x90, 64, 100); await b.go(20);
+    same('PC plays two notes', (await state(b)).voices, 2);
+    b.usb.play(0x90, 60, 0); b.usb.play(0x80, 64, 0); await b.go(350);
+    same('PC releases them', (await state(b)).voices, 0);
+    b.usb.play(0x90, 60, 100); await b.go(20); b.usb.play(0xb0, 123, 0); await b.go(350);
+    same('all-notes-off from the PC', (await state(b)).voices, 0);
+    b.usb.play(0xb0, 64, 127); await b.go(5); same('pedal from the PC', (await state(b)).pedal, 'down');
+    b.usb.play(0xb0, 64, 0); await b.go(5); same('and up', (await state(b)).pedal, 'up');
+    same('nothing is echoed back', midi(b), '');
+    clean(b);
+  },
+  async midi2() {
+    const b = await start();
+    await select(b, 'piano'); await b.go(350); midi(b);
+    await b.ask('x150', 60); await b.ask('k60 64 67', 500);
+    same('piano: the hand keeps three released notes ringing', (await state(b)).voices, 3);
+    await b.go(900);
+    same('piano: they stop when the hand leaves', (await state(b)).voices, 0);
+    same('piano: the pedal goes out over USB', midi(b), 'B0 64 127, 90 60 100, 90 64 100, 90 67 100, 80 60 0, 80 64 0, 80 67 0, B0 64 0');
+    clean(b);
+  },
+  async midi3() {
+    const b = await start(), range = 'B0 101 0, B0 100 0, B0 6 12, B0 101 127, B0 100 127';
+    await select(b, 'theremin'); await b.ask('k60', 250); midi(b);
+    await b.ask('x210', 1250);
+    same('theremin: hand halfway raises the last note half an octave', midi(b), `${range}, E0 127 95, 90 60 100, 80 60 0`);
+    await b.ask('k65', 250);
+    same('theremin: a key alone plays its own note', midi(b), `${range}, E0 0 64, 90 65 100, 80 65 0`);
+    clean(b);
+  },
+  async midi4() {
+    const b = await start(), range = 'B0 101 0, B0 100 0, B0 6 12, B0 101 127, B0 100 127';
+    await select(b, 'prisoner'); midi(b);
+    await b.ask('x210', 100); await b.ask('k60 64 67', 1200);
+    same('prisoner: a chord bends together and the hand keeps it', midi(b), `${range}, E0 127 95, 90 60 100, 90 64 100, 90 67 100, 80 60 0, 80 64 0, 80 67 0`);
+    await b.ask('x365', 1250);
+    same('prisoner: the far zone returns the chord to its exact notes', midi(b), `${range}, E0 0 64, 90 60 100, 90 64 100, 90 67 100, 80 60 0, 80 64 0, 80 67 0`);
+    clean(b);
+  },
+  async hand() {
+    // A real hand in front of the sensor, moving, with the theremin.
+    const b = await start();
+    await select(b, 'theremin'); midi(b);
+    b.sensor.hand = 390; await b.go(120);
+    for (let mm = 390; mm > 80; mm -= 10) { b.sensor.hand = mm; await b.go(17); }
+    b.sensor.hand = 0; await b.go(250);
+    const played = midi(b).split(', ').filter((m) => !m.startsWith('B0')), bends = played.filter((m) => m.startsWith('E0')).map((m) => { const [, low, high] = m.split(' ').map(Number); return low + 128 * high; });
+    check('a hand coming closer glides upwards', bends.length > 12 && Math.max(...bends) > 14000, played.join(', '));
+    check('and plays one note from start to end', played.filter((m) => m.startsWith('90')).length === 1 && played.at(-1).startsWith('80'), played.join(', '));
+    const s = await state(b);
+    check('sensor is healthy', s.sensor === 'ok' && s.errors === 0 && s.at === -1, s);
+    clean(b);
+  },
+  async keys() {
+    const b = await start();
+    await b.ask('v0'); midi(b);
+    for (let k = 0; k < 49; k++) { b.key(k, true); await b.go(3); b.key(k, false); await b.go(10); }
+    await b.go(5);
+    same('all 49 keys play their own note', midi(b), Array.from({ length: 49 }, (_, k) => `90 ${36 + k} 100, 80 ${36 + k} 0`).join(', '));
+    await b.go(300);
+    // Keys that do not share wires in a way that makes ghosts: one per row.
+    const chord = [0, 7, 14, 21, 28, 35, 42]; for (const k of chord) b.key(k, true);
+    await b.go(20); same('a chord of seven', (await state(b)).voices, 7);
+    for (const k of chord) b.key(k, false); await b.go(20);
+    midi(b); b.key(5, true); await b.go(0.3); b.key(5, false); await b.go(10); same('a spike shorter than a scan or two is no key press', midi(b), '');
+    for (let i = 0; i < 8; i++) { b.key(9, i % 2 === 0); await b.go(1.1); } b.key(9, true); await b.go(30);
+    same('a bouncing contact is one key press', midi(b), '90 45 100'); b.key(9, false); await b.go(20);
+    const s = await state(b);
+    same('counted right', `${s.presses} ${s.lost} ${s.missed}`, '57 0 0');
+    clean(b);
+  },
+  async button() {
+    const b = await start();
+    await select(b, 'organ'); midi(b);
+    b.button = true; await b.go(60); b.key(48, true); await b.go(20); b.key(48, false); await b.go(20);
+    b.key(47, true); await b.go(20); b.key(47, false); await b.go(20); b.key(47, true); await b.go(20); b.key(47, false); await b.go(20);
+    b.key(20, true); await b.go(20); b.key(20, false); await b.go(20); b.button = false; await b.go(60);
+    let s = await state(b);
+    same('button and top keys set the volume', `${s.volume} ${s.sound}`, '45 organ'); same('silently for the PC', midi(b), '');
+    const sounds = [];
+    for (let i = 0; i < 4; i++) { b.button = true; await b.go(60); b.button = false; await b.go(60); sounds.push((await state(b)).sound); }
+    same('a tap goes to the next sound', sounds, ['piano', 'theremin', 'prisoner', 'organ']);
+    b.key(24, true); await b.go(20); b.button = true; await b.go(1100); b.button = false; await b.go(60);
+    s = await state(b);
+    same('holding it is panic', `${s.sound} ${s.voices}`, 'organ 0');
+    check('and the PC hears it', midi(b).includes('B0 123 0, B0 120 0'));
+    b.key(24, false); await b.go(1100); s = await state(b);
+    same('volume and sound are saved', `${s.state} ${s.kept} ${s.saves}`, 'ok 45/organ 1');
+    clean(b);
+  },
+  async settings1() {
+    const b = await start();
+    await select(b, 'prisoner'); await b.ask('v25'); await b.ask('m', 1100);
+    let s = await state(b); same('saved', `${s.state} ${s.kept} ${s.saves} ${s.room}`, 'ok 25/prisoner 1 4095');
+    b.usb.send('R\n'); await b.until(() => b.boots === 2, 200); await b.until(() => b.usb.ready, 1000); await b.go(20);
+    s = await state(b); same('volume and sound survive a restart', `${s.volume} ${s.sound} ${s.reset} ${s.state}`, '25 prisoner power-on ok');
+    await b.ask('v5'); await b.ask('s', 1100);
+    same('changes from the console are not saved', (await state(b)).saves, 1);
+    check('only the settings area was written', b.flashLog.every(([, at]) => at >= 0x3f0000 && at < 0x400000), b.flashLog);
+    clean(b);
+  },
+  async settings2() {
+    const b = await start();
+    await select(b, 'piano'); await b.ask('v15'); await b.ask('h1'); await b.ask('k48 55 60 64', 250); await b.ask('m', 1100);
+    let s = await state(b); same('a save waits while the piano rings', `${s.state} ${s.saves} ${s.voices}`, 'waiting 0 4');
+    await b.ask('h0', 700); s = await state(b);
+    same('and is done once it is quiet', `${s.state} ${s.kept} ${s.saves} ${s.missed}`, 'ok 15/piano 1 0');
+    clean(b);
+  },
+  async hang1() {
+    const b = await start();
+    await b.ask('v35'); await select(b, 'theremin'); await b.ask('m', 1100);
+    b.usb.text = ''; b.usb.send('W\n'); await b.go(5); same('says so first', b.usb.text, 'hanging core 0\n');
+    await b.until(() => b.boots === 2, 700); await b.until(() => b.usb.ready, 1000); await b.go(20);
+    const s = await state(b); same('recovers from a main-loop hang', `${s.reset} ${s.volume} ${s.sound} ${s.missed}`, 'main-loop-stall 35 theremin 0');
+    clean(b);
+  },
+  async hang2() {
+    const b = await start();
+    await select(b, 'piano'); await b.ask('h1'); await b.ask('k48 55', 100); b.usb.send('A\n'); await b.until(() => b.boots === 2, 900); await b.until(() => b.usb.ready, 1000); await b.go(20);
+    const s = await state(b); same('recovers from an audio hang during a chord', `${s.reset} ${s.sound} ${s.missed}`, 'audio-core-stall piano 0');
+    b.usb.send('R\n'); await b.until(() => b.boots === 3, 200); await b.until(() => b.usb.ready, 1000); await b.go(20);
+    same('and forgets the reason afterwards', (await state(b)).reset, 'power-on');
+    b.problems = b.problems.filter((p) => !/late/.test(p)); b.underruns = 0;
+    clean(b);
+  },
+  async sensor() {
+    const b = await start();
+    const worst = async (name, test) => { await b.ask('r', 5); await test(); const s = await state(b); check(`${name}: nothing else suffers`, s.missed === 0 && s.lost === 0 && s.loopMax < 700, s); return s; };
+    let s = await worst('unplugged', async () => { b.sensor.plugged = false; await b.go(150); });
+    check('is noticed', s.sensor === 'missing' && s.errors > 0, s);
+    b.sensor.plugged = true; check('and works again once plugged in', await b.until(() => false, 700) || (await state(b)).sensor === 'ok', await state(b));
+    await worst('wires stuck', async () => { b.sensor.jammed = true; await b.go(250); });
+    b.sensor.jammed = false; await b.go(700); same('works again', (await state(b)).sensor, 'ok');
+    await worst('gone quiet', async () => { b.sensor.quiet = true; await b.go(400); });
+    b.sensor.quiet = false; await b.go(700); same('works again', (await state(b)).sensor, 'ok');
+    clean(b);
+  },
+  async noSensor() {
+    const b = new Board({ bootrom, uf2: [uf2] }); b.record = false; b.sensor.plugged = false;
+    await b.until(() => b.usb.ready, 1500); await b.go(200);
+    const s = await state(b); same('plays without sensor and without recordings', `${s.sensor} ${s.bank} ${s.sound} ${s.missed}`, 'missing missing organ 0');
+    await b.ask('s'); same('and skips the piano', (await state(b)).sound, 'theremin');
+    clean(b);
+  },
+  async badBank() {
+    const bank = makeBank(); bank[5000] ^= 1;
+    const b = await start({ bank });
+    const s = await state(b); same('a damaged bank is not played', `${s.bank} ${s.sound}`, 'missing organ');
+    clean(b);
+  },
+  async load() {
+    const b = await start();
+    for (const sound of ['organ', 'piano', 'theremin', 'prisoner']) {
+      await select(b, sound); await b.go(120); await b.ask('r', 5); await b.ask('l', 90);
+      const s = await state(b); console.log(`      ${sound}: 16 voices take ${s.max}% of core 1, longest main loop ${s.loopMax} us`);
+      check(`${sound}: 16 voices in time`, s.missed === 0 && s.voices === 16 && s.max < 80, s);
+      await b.ask('p', 60);
+    }
+    const [zero, one] = b.lowestStack; console.log(`      stack: core 0 ${0x20042000 - zero} bytes`);
+    clean(b);
+  },
+};
+
+if (wanted.length === 1) {
+  try { await parts[wanted[0]](); } catch (e) { check(e.message, false); }
+  process.exit(failed ? 1 : 0);
+}
+const names = wanted.length ? wanted : Object.keys(parts), begin = Date.now();
+let bad = 0;
+await Promise.all(Array.from({ length: Math.max(1, availableParallelism()) }, async () => {
+  for (let name; (name = names.shift()); ) await new Promise((done) => {
+    let out = '';
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), bootrom, uf2, name]);
+    child.stdout.on('data', (d) => (out += d)); child.stderr.on('data', (d) => (out += d));
+    child.on('close', (code) => { if (code) bad++; console.log(`--- ${name}\n${out.trimEnd()}`); done(); });
+  });
+}));
+console.log(bad ? `${bad} parts FAILED` : 'all parts passed', `in ${((Date.now() - begin) / 1000).toFixed(0)} s`);
+process.exit(bad ? 1 : 0);

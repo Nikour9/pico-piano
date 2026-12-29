@@ -51,7 +51,15 @@ pub fn start() -> Chip {
         w.pwm().set_bit().rtc().set_bit().spi0().set_bit().spi1().set_bit().sysinfo().set_bit();
         w.tbman().set_bit().timer().set_bit().uart0().set_bit().uart1().set_bit()
     });
-    let usb_clock = start_clocks(p.XOSC, p.CLOCKS, p.PLL_SYS, p.PLL_USB, &p.VREG_AND_CHIP_RESET, &p.WATCHDOG, &mut p.RESETS);
+    let usb_clock = start_clocks(
+        p.XOSC,
+        p.CLOCKS,
+        p.PLL_SYS,
+        p.PLL_USB,
+        &p.VREG_AND_CHIP_RESET,
+        &p.WATCHDOG,
+        &mut p.RESETS,
+    );
     const ALL: u32 = 0x01FF_FFFF;
     // SAFETY: zero is a valid value: nothing is held in reset.
     p.RESETS.reset().write(|w| unsafe { w.bits(0) });
@@ -59,7 +67,12 @@ pub fn start() -> Chip {
 
     Chip {
         flash: flash::Flash::new(),
-        usb: usb::UsbParts { registers: p.USBCTRL_REGS, memory: p.USBCTRL_DPRAM, clock: usb_clock, resets: p.RESETS },
+        usb: usb::UsbParts {
+            registers: p.USBCTRL_REGS,
+            memory: p.USBCTRL_DPRAM,
+            clock: usb_clock,
+            resets: p.RESETS,
+        },
         watchdog: watchdog::Watchdog::new(p.WATCHDOG),
         dma: p.DMA,
         i2c1: p.I2C1,
@@ -83,8 +96,10 @@ fn start_clocks(
     // Allows 64 ms for the crystal: on clone boards it is often slow to start.
     let crystal = setup_xosc_blocking(xosc, CRYSTAL_HZ.Hz()).ok().expect("crystal");
     let mut clocks = ClocksManager::new(clocks);
-    let pll_sys = setup_pll_blocking(pll_sys, CRYSTAL_HZ.Hz(), PLL_CPU, &mut clocks, resets).ok().expect("PLL");
-    let pll_usb = setup_pll_blocking(pll_usb, CRYSTAL_HZ.Hz(), PLL_USB_48MHZ, &mut clocks, resets).ok().expect("PLL");
+    let pll_sys =
+        setup_pll_blocking(pll_sys, CRYSTAL_HZ.Hz(), PLL_CPU, &mut clocks, resets).ok().expect("PLL");
+    let pll_usb =
+        setup_pll_blocking(pll_usb, CRYSTAL_HZ.Hz(), PLL_USB_48MHZ, &mut clocks, resets).ok().expect("PLL");
     // More voltage before more speed. The CPU still runs at 12 MHz or less.
     const VOLTS_1_15: u8 = 0b1100;
     if vreg.vreg().read().vsel().bits() < VOLTS_1_15 {

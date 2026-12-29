@@ -89,7 +89,9 @@ impl Flash {
             // SAFETY: nobody else uses these while reading is off.
             let (ssi, io) = unsafe { (&*pac::XIP_SSI::ptr(), &*pac::IO_QSPI::ptr()) };
             let select = |low: bool| {
-                io.gpio_qspiss().gpio_ctrl().modify(|_, w| if low { w.outover().low() } else { w.outover().high() });
+                io.gpio_qspiss()
+                    .gpio_ctrl()
+                    .modify(|_, w| if low { w.outover().low() } else { w.outover().high() });
                 let _ = io.gpio_qspiss().gpio_ctrl().read(); // wait until it has taken effect
             };
             select(true);
@@ -126,7 +128,8 @@ impl Flash {
             rom_data::flash_exit_xip();
             work();
             rom_data::flash_flush_cache(); // also hands the chip-select pin back
-            let start_reading: unsafe extern "C" fn() = core::mem::transmute(FAST_READING.0.as_ptr() as usize | 1);
+            let start_reading: unsafe extern "C" fn() =
+                core::mem::transmute(FAST_READING.0.as_ptr() as usize | 1);
             start_reading();
             for (i, value) in saved.into_iter().enumerate() {
                 pad(i).write_volatile(value);

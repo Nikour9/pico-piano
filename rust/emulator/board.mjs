@@ -98,7 +98,7 @@ class Sensor {
   }
   attach(i2c, clock) {
     this.log = [];
-    const later = (fn) => { if (this.jammed) return; const a = clock.createAlarm(fn); a.schedule(90_000); };
+    const later = (fn) => { if (this.jammed) return; const life = i2c.life; clock.createAlarm(() => { if (i2c.life === life) fn(); }).schedule(90_000); };
     i2c.onStart = () => i2c.completeStart();
     i2c.onConnect = (address, mode) => later(() => { this.first = mode === 0; i2c.completeConnect(this.plugged && address === 0x29); });
     i2c.onWriteByte = (v) => later(() => {
@@ -110,71 +110,119 @@ class Sensor {
   }
 }
 
-// Enumerates the device as a PC would and then moves serial text and MIDI packets.
+// The PC's end of the cable. As strict as a real one: a packet counts only if it was armed, and its
+// number (0, 1, 0, 1...) is the expected one. Otherwise it is lost, and reported as a problem.
+const FULL = 1 << 15, NUMBER = 1 << 13, STALL = 1 << 11, ARMED = 1 << 10, LENGTH = 0x3ff;
+const CONSOLE = 2, MIDI = 3;
 class UsbHost {
   constructor(board, usb) {
-    Object.assign(this, { board, usb, jobs: [], job: null, text: '', midi: [], armed: {}, toCdc: [], toMidi: [], strings: {}, ready: false, resets: 0 });
-    usb.onUSBEnabled = () => usb.resetDevice();
-    usb.onResetReceived = () => { this.resets++; this.enumerate(); };
-    usb.onEndpointWrite = (ep, data) => {
-      if (ep === 0) this.controlIn(data);
-      else if (ep === 2) this.text += Buffer.from(data).toString('latin1');
-      else if (ep === 3) for (let i = 0; i + 3 < data.length; i += 4) this.midi.push([...data.slice(i, i + 4)]);
+    Object.assign(this, { board, usb, text: '', midi: [], strings: {}, ready: false, resets: 0, listening: true, plugged: true });
+    this.forget();
+    usb.onUSBEnabled = () => {};
+    usb.onResetReceived = () => { this.resets++; this.forget(); this.enumerate(); };
+    // The device appears when it switches its pull-up on.
+    const write = usb.handleSieCtrlWrite.bind(usb);
+    usb.handleSieCtrlWrite = (v) => { const was = usb.sieCtrl; write(v); if (v & 1 << 16 && !(was & 1 << 16)) usb.resetDevice(); };
+    usb.DPRAMUpdated = (offset, value) => {
+      if (offset < 0x80 || offset >= 0x100 || !(value & (ARMED | STALL))) return;
+      if (value & 1 << 26) board.problem('double buffering is not emulated');
+      board.after(10, () => this.serve((offset - 0x80) >> 3, !!(offset & 4)));
     };
-    usb.onEndpointRead = (ep) => { this.armed[ep] = true; this.push(); };
   }
-  control(type, request, value, index, length, data = null) {
-    return new Promise((done) => { this.jobs.push({ type, request, value, index, length, data, got: [], done }); this.nextJob(); });
+  forget() { this.ready = false; this.jobs = []; this.job = null; this.number = { in: Array(16).fill(0), out: Array(16).fill(0) }; this.queue = { [CONSOLE]: [], [MIDI]: [] }; }
+  get memory() { return this.board.rp.usbDPRAMView; }
+  bufferOf(ep, out) { return ep ? this.memory.getUint32(8 * ep + (out ? 4 : 0), true) & 0xffc0 : 0x100; }
+  done(ep, out, at, control) {
+    this.memory.setUint32(at, control, true);
+    this.usb.indicateBufferReady(ep, out);
   }
-  nextJob() {
-    if (this.job || !this.jobs.length) return;
-    const j = (this.job = this.jobs.shift());
-    this.armed[0] = false;
-    this.statusSent = false;
-    this.usb.sendSetupPacket(new Uint8Array([j.type, j.request, j.value & 255, j.value >> 8, j.index & 255, j.index >> 8, j.length & 255, j.length >> 8]));
-  }
-  controlIn(data) {
-    const j = this.job;
-    if (!j) return;
-    if (j.type & 0x80 && j.length) {
-      j.got.push(...data);
-      if (data.length < 64 || j.got.length >= j.length) { j.wantStatus = true; this.push(); }
-    } else if (data.length === 0) this.finish();
-  }
-  finish() { const j = this.job; this.job = null; this.board.after(100, () => { j.done(j.got); this.board.after(50, () => this.nextJob()); }); }
-  push() {
-    const j = this.job;
-    if (j && this.armed[0]) {
-      if (j.wantStatus) { this.armed[0] = false; this.usb.endpointReadDone(0, new Uint8Array(0)); this.finish(); }
-      else if (!(j.type & 0x80) && j.data) { this.armed[0] = false; const d = j.data; j.data = null; this.usb.endpointReadDone(0, new Uint8Array(d)); }
+  serve(ep, out) {
+    if (!this.plugged) return;
+    const at = 0x80 + ep * 8 + (out ? 4 : 0), control = this.memory.getUint32(at, true), number = control >> 13 & 1;
+    const job = this.job, bytes = this.board.rp.usbDPRAM, buffer = this.bufferOf(ep, out);
+    if (ep === 0 && job && control & STALL && this.usb.epStallArm & (out ? 2 : 1) && job.stage === (out ? 'out' : 'in')) { this.finish(null); return; }
+    if (!(control & ARMED)) return;
+    if (out) {
+      const queue = this.queue[ep];
+      const data = ep ? queue?.length && queue.splice(0, 64) : job?.stage === 'out' && job.toSend.splice(0, 64);
+      if (!data) return;
+      const expected = number === this.number.out[ep];
+      this.number.out[ep] ^= 1;
+      if (!expected) { this.board.problem(`USB: packet to endpoint ${ep} lost, wrong number`); this.board.after(10, () => this.serve(ep, out)); return; }
+      if (data.length > (control & LENGTH)) this.board.problem(`USB: endpoint ${ep} armed for only ${control & LENGTH} bytes`);
+      bytes.set(data, buffer);
+      this.done(ep, out, at, (control & ~(ARMED | LENGTH)) | FULL | data.length);
+      if (ep === 0) { if (job.status) this.finish(job.got); else if (!job.toSend.length) this.status('in'); }
+    } else {
+      if (ep ? !this.listening : job?.stage !== 'in') return;
+      if (!(control & FULL)) this.board.problem(`USB: endpoint ${ep} sent a packet it had not filled`);
+      const data = [...bytes.slice(buffer, buffer + (control & LENGTH))], expected = number === this.number.in[ep];
+      this.number.in[ep] ^= expected ? 1 : 0;
+      this.done(ep, out, at, control & ~(ARMED | FULL));
+      if (!expected) { this.board.problem(`USB: packet from endpoint ${ep} lost, wrong number`); return; }
+      if (ep === CONSOLE) this.text += Buffer.from(data).toString('latin1');
+      else if (ep === MIDI) { if (data.length % 4 || !data.length) this.board.problem('USB: broken MIDI packet'); for (let i = 0; i + 3 < data.length; i += 4) this.midi.push(data.slice(i, i + 4)); }
+      else if (ep === 0) {
+        if (job.status) { if (data.length) this.board.problem('USB: answer longer than asked'); this.finish(job.got); return; }
+        job.got.push(...data);
+        if (data.length < 64 || job.got.length >= job.length) this.status('out');
+      }
     }
-    for (const [ep, queue] of [[2, this.toCdc], [3, this.toMidi]])
-      if (this.armed[ep] && queue.length) { this.armed[ep] = false; this.usb.endpointReadDone(ep, new Uint8Array(queue.splice(0, 64))); }
+  }
+  status(stage) { const job = this.job; Object.assign(job, { status: true, stage, toSend: [] }); this.board.after(5, () => job === this.job && this.serve(0, stage === 'out')); }
+  // Resolves to the bytes received, or null if the device refused.
+  control(type, request, value, index, length, data = []) {
+    return new Promise((done) => { this.jobs.push({ type, request, value, index, length, toSend: [...data], got: [], done }); this.next(); });
+  }
+  next() {
+    if (this.job || !this.jobs.length) return;
+    const j = (this.job = this.jobs.shift()), incoming = !!(j.type & 0x80);
+    j.stage = incoming || !j.length ? 'in' : 'out'; j.status = !incoming && !j.length;
+    this.number.in[0] = this.number.out[0] = 1;
+    // A new request ends whatever was under way.
+    for (const at of [0x80, 0x84]) this.memory.setUint32(at, this.memory.getUint32(at, true) & ~ARMED, true);
+    this.usb.epStallArm = 0;
+    this.usb.sendSetupPacket(new Uint8Array([j.type, j.request, j.value & 255, j.value >> 8, j.index & 255, j.index >> 8, j.length & 255, j.length >> 8]));
+    this.board.after(500_000, () => { if (this.job === j) { this.board.problem(`USB: no answer to request ${j.type}/${j.request}/${j.value}`); this.finish(null); } });
+  }
+  finish(result) {
+    const j = this.job; this.job = null;
+    if (result && j.type === 0 && j.request === 9) for (const n of [this.number.in, this.number.out]) n.fill(0);
+    if (result && j.type === 2 && j.request === 1) this.number[j.index & 0x80 ? 'in' : 'out'][j.index & 15] = 0;
+    this.board.after(100, () => { j.done(result); this.board.after(50, () => this.next()); });
   }
   async enumerate() {
-    this.ready = false; this.jobs = []; this.job = null; this.armed = {};
-    this.device = await this.control(0x80, 6, 0x100, 0, 64);
+    const descriptor = (value, length, index = 0) => this.control(0x80, 6, value, index, length);
+    this.device = await descriptor(0x100, 64);
     await this.control(0, 5, 7, 0, 0);
-    this.device = await this.control(0x80, 6, 0x100, 0, 18);
-    const head = await this.control(0x80, 6, 0x200, 0, 9);
-    this.config = await this.control(0x80, 6, 0x200, 0, head[2] | head[3] << 8);
-    for (let i = 0; i <= 4; i++) this.strings[i] = await this.control(0x80, 6, 0x300 + i, i ? 0x409 : 0, 255);
+    this.device = await descriptor(0x100, 18);
+    const head = await descriptor(0x200, 9);
+    this.config = await descriptor(0x200, head[2] | head[3] << 8);
+    this.windows = await descriptor(0x3ee, 18); // Windows asks for this one. Refusing is right.
+    this.strings = {};
+    for (let i = 0; i <= 4; i++) this.strings[i] = await descriptor(0x300 + i, 255, i ? 0x409 : 0);
     await this.control(0, 9, 1, 0, 0);
     await this.lineCoding(115200);
-    await this.control(0x21, 0x22, 3, 0, 0);
+    await this.terminal(true);
     this.ready = true;
   }
+  // A new request from the PC: both ends start numbering again.
+  clearHalt(address) { return this.control(2, 1, 0, address, 0); }
+  terminal(open) { return this.control(0x21, 0x22, open ? 3 : 0, 0, 0); }
   lineCoding(baud) { return this.control(0x21, 0x20, 0, 0, 7, [baud & 255, baud >> 8 & 255, baud >> 16 & 255, 0, 0, 0, 8]); }
-  send(text) { this.toCdc.push(...Buffer.from(text, 'latin1')); this.push(); }
-  play(...bytes) { this.toMidi.push(bytes[0] >> 4, ...bytes); this.push(); }
+  listen(on) { this.listening = on; if (on) for (const ep of [1, CONSOLE, MIDI]) this.serve(ep, false); }
+  put(ep, bytes) { this.queue[ep].push(...bytes); this.board.after(5, () => this.serve(ep, true)); }
+  send(text) { this.put(CONSOLE, Buffer.from(text, 'latin1')); }
+  play(...bytes) { this.put(MIDI, [bytes[0] >> 4, ...bytes]); }
   takeMidi() { const m = this.midi.map((p) => p.slice(1).map((v, i) => (i ? v : v.toString(16).toUpperCase())).join(' ')); this.midi = []; return m; }
 }
 
 export class Board {
-  constructor({ bootrom, uf2 = [], onFault } = {}) {
+  constructor({ bootrom, uf2 = [], bank, onFault } = {}) {
     this.rom = new Uint32Array(fs.readFileSync(bootrom).buffer.slice(0, 16384));
     this.flash = new Uint8Array(16 << 20).fill(0xff);
     for (const f of uf2) loadUf2(f, this.flash);
+    if (bank) this.flash.set(bank, 0x40000);
     this.pressed = new Set(); this.button = false; this.audio = []; this.record = true; this.boots = 0; this.problems = []; this.flashLog = [];
     this.onFault = onFault;
     this.sensor = new Sensor(this);
@@ -280,12 +328,22 @@ export class Board {
     rp.readUint16 = (a) => { a >>>= 0; if (a >= 0x20000000 && a < 0x20042000) return view.getUint16(a - 0x20000000, true); flashCheck(a); return a < 0x10000000 ? (a & 2 ? rp.bootrom[a >> 2] >>> 16 : rp.bootrom[a >> 2] & 0xffff) : read16(plain(a)); };
     rp.readUint8 = (a) => { a >>>= 0; if (a >= 0x20000000 && a < 0x20042000) return sram[a - 0x20000000]; flashCheck(a); return read8(plain(a)); };
 
+    // Holding the I2C controller in reset clears it, whatever it was doing.
+    const resets = rp.peripherals[0x4000c], resetWrite = resets.writeUint32.bind(resets), i2c = rp.i2c[1];
+    i2c.life = 0;
+    resets.writeUint32 = (o, v) => {
+      resetWrite(o, v);
+      if (o || !(v & 1 << 4)) return;
+      Object.assign(i2c, { life: i2c.life + 1, state: 0, busy: false, stop: false, pendingRestart: false, firstByte: false, enable: 0, intRaw: 0, abortSource: 0 });
+      for (const fifo of [i2c.rxFIFO, i2c.txFIFO]) while (!fifo.empty) fifo.pull();
+    };
+
     this.fixDma(rp);
     this.pacedI2s(rp);
     this.sensor.attach(rp.i2c[1], rp.clock);
     this.usb = new UsbHost(this, rp.usbCtrl);
     const dog = rp.peripherals[0x40058];
-    dog.onWatchdogTrigger = () => { this.reason = dog.reason; this.wantReset = true; };
+    dog.onWatchdogTrigger = () => { this.reason = dog.reason; this.wantReset = true; dog.alarm.enable = dog.timer.enable = false; };
 
     // Core 1 waits in the boot ROM. Core 0 runs the boot stage from the image, as the ROM would.
     for (const c of this.cores) { c.t = 0; c.VTOR = 0; c.SP = this.rom[0]; }
@@ -312,7 +370,18 @@ export class Board {
   fixDma(rp) {
     const dma = rp.dma, read = dma.readUint32.bind(dma), write = dma.writeUint32.bind(dma);
     let control = 0, value = 0;
-    dma.readUint32 = (o) => (o === 0x434 ? control : o === 0x438 ? value : read(o));
+    let seen = -1;
+    dma.readUint32 = (o) => {
+      if (o === 0x434) return control;
+      if (o === 0x438) return value;
+      const got = read(o), core = rp.core;
+      // The audio core waits here for the next block. Skip to the next thing that happens.
+      if (o === 0x400 && core === this.cores[1] && !(got & 3)) {
+        if (seen === core.PC) core.t = Math.max(core.t, this.now + Math.floor(rp.clock.nanosToNextAlarm * rp.clkSys / 1e9));
+        seen = core.PC;
+      }
+      return got;
+    };
     dma.writeUint32 = (o, v) => { if (o === 0x434) control = v; else if (o === 0x438) value = v; else write(o, v); };
     for (const ch of dma.channels) {
       const start = ch.start.bind(ch);
