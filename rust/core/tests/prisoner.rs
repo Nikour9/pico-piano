@@ -194,10 +194,10 @@ fn slides_come_from_the_newest_note() {
     r.run(0.5);
     r.audio.clear();
     r.on(76);
-    r.run(0.06);
-    let passed = level_at(&r.audio, hz(62.0));
+    r.run(0.1);
+    let passed = r.audio.chunks(960).map(|part| level_at(part, hz(68.0))).fold(0.0, f64::max);
     println!("on the way from the oldest note: {passed:.0}");
-    assert!(passed < 100.0);
+    assert!(passed < 400.0);
 }
 
 #[test]

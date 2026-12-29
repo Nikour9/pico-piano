@@ -108,6 +108,8 @@ fn a_hand_is_only_believed_or_lost_twice_in_a_row() {
         h.see(200.0);
         h.see(330.0); // wild, but never twice running
         h.see(200.0);
+        h.see(330.0);
+        h.see(200.0);
     }
     assert!(h.tracker.present() && (h.mm() - 200.0).abs() < 1.0);
     h.tracker.tick(h.now + 90_000); // late, but not yet gone

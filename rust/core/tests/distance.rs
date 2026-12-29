@@ -115,6 +115,7 @@ impl Rig<'static> {
             sent: Vec::new(),
             status: 11,
         })));
+        sensor.borrow_mut().regs[1][0x91] = 0x3C; // each sensor has its own value here
         let driver = Box::leak(Box::new(Vl53l0x::new(Wire(sensor))));
         Self { sensor, driver, script: Box::pin(driver.script()), readings: 0, last: Default::default() }
     }
@@ -213,7 +214,7 @@ fn set_up_is_the_one_tried_on_the_real_sensor() {
         .iter()
         .flatten()
         .fold(0u32, |sum, &b| sum.rotate_left(5) ^ u32::from(b).wrapping_mul(0x9E37_79B9));
-    assert_eq!((sent.len(), sum), (156, 0xFBD3_867C));
+    assert_eq!((sent.len(), sum), (156, 0xEB38_04DC));
 }
 
 #[test]

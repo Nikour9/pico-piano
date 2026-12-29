@@ -94,6 +94,21 @@ fn pedal_holds_and_drops() {
 }
 
 #[test]
+fn key_and_pc_can_hold_the_same_note() {
+    let mut r = rig();
+    r.on(60);
+    r.blocks(20);
+    r.send(SynthEvent::NoteOn { note: 60, source: FROM_USB }); // strikes it again
+    r.blocks(20);
+    r.send(SynthEvent::NoteOff { note: 60, source: FROM_USB });
+    r.blocks(200);
+    assert_eq!(r.synth.active_voices(), 1); // the finger is still there
+    r.off(60);
+    r.blocks(200);
+    assert_eq!(r.synth.active_voices(), 0);
+}
+
+#[test]
 fn a_held_key_outlives_pedalled_notes() {
     let mut r = rig();
     r.send(SynthEvent::Pedal(true));

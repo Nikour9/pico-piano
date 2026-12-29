@@ -20,9 +20,13 @@ fn key_press_is_fast_and_release_is_clean() {
 fn key_ignores_single_scan_spikes() {
     let mut k = KeyDebouncer::new();
     assert!((0..200).all(|i| k.update(i % 2 == 0).is_none()));
-    (0..2).for_each(|_| _ = k.update(true));
-    (0..16).for_each(|_| _ = k.update(false));
-    assert!(!k.down() && k.update(true).is_none()); // nor right after a release
+    while !k.down() {
+        k.update(true);
+    }
+    while k.down() {
+        k.update(false);
+    }
+    assert!(k.update(true).is_none()); // nor right after a release
 }
 
 struct ButtonRig {
