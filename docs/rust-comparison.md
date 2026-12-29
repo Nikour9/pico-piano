@@ -1,84 +1,71 @@
 # The Rust version against the C++ one
 
-The firmware exists twice: the original in C++ and a full port in [`rust/`](../rust). This compares them.
+The firmware exists twice: the original in C++, and [`rust/`](../rust), which began as an exact port and has since moved
+on. This says what is different, and why.
 
-**In short:** they sound the same, sample for sample, and behave the same to the player. The Rust version fixes a
-few faults and is safer to change. The C++ version uses less of the audio core for three of the four sounds, is a
-quarter smaller, and has been played for longer.
+**In short:** a key is heard sooner, twice as many notes can sound at once for about the same work, and the faults found
+in a thorough review are fixed in the Rust version only. Ordinary playing still sounds the same, sample for sample. The
+C++ version is smaller and has been played for longer.
 
-## Sound and behaviour
-
-| Compared | Result |
-|---|---|
-| Synth, 5.9 hours of random music with all sounds, hand and pedal | Every sample identical |
-| What each finished firmware sends to the amplifier, from power-on, all four sounds | Every sample identical |
-| Hand tracking, keys, button and MIDI, 53 million steps | Identical |
-| Saved settings, 160,000 simulated power cuts | Every byte identical |
-| Traffic to the distance sensor, faults included | Every byte identical |
-| USB description, console commands and replies | Identical |
-
-The comparison of the finished firmwares used a made-up piano bank, because the real one is not in the repository.
-
-## On the real board
-The Rust version passes all 15 checks of `midi_check.ps1` and all 10 of `settings_check.ps1`, as the C++ version does.
-Played by hand, with 186 key presses, it sounded right and lost nothing. The longest wait from a key to its sound being rendered
-was 1.3 ms.
-
-| Busiest block, 16 notes started at once | C++ | Rust |
-|---|---|---|
-| Prisoner | 75% | 75% |
-| Piano | 33% | 42% |
-| Theremin | 27% | 34% |
-| Organ | 26% | 33% |
-| Missed blocks | 0 | 0 |
-| Pause for saving settings | 0.2 ms | 0.2 ms |
-| Sound back after a hang of either core | 1.3 s | 1.3 s |
-
-## Figures from the emulated board
+## Figures
 
 | | C++ | Rust |
 |---|---|---|
-| Audio core with 16 notes: Organ | 19.8% | 26.4% |
-| Piano | 18.3% | 25.6% |
-| Theremin | 20.5% | 27.1% |
-| Prisoner, the heaviest | 63.2% | 63.6% |
-| Prisoner, block in which all 16 notes start | 72.6% | 72.9% |
-| Longest turn of the main loop under load | 25 us | 13-21 us |
-| Program in flash | 79 KB | 108 KB |
-| RAM for program and data | 176 KB | 177 KB |
+| Key to sound, average (emulated) | 2.9 ms | 1.7 ms |
+| Key to sound, worst of 100 (emulated) | 3.7 ms | 2.6 ms, with 25 other notes held |
+| Keys scanned per second | 2,000 | 4,000 |
+| Notes at once | 16 | 32 |
+| Audio core, 16 Organ, Piano, Theremin, Prisoner notes (emulated) | 20, 18, 21, 63% | 16, 17, 18, 35% |
+| Audio core, 32 notes | - | 31, 32, 34, 65% |
+| Program in flash | 75 KB | 147 KB |
 
-The gap on the lighter sounds comes from the compiler: LLVM makes less use of half of this processor's registers than GCC.
-It costs nothing audible, as the deadline is 100% and the heaviest case is level.
+"Emulated" means the finished firmware on the emulated RP2040 in [`rust/emulator`](../rust/emulator). It reads the piano
+samples without delay, so the piano takes a little more on the real board.
 
-## What the Rust version does better
-- **Settings are saved once, a second after the last change.** The C++ version means to do this, but notes the time of the
-  change slightly later than the time it compares with, so the wait ends at once and every step of the volume is
-  written to flash.
-- **A flood of notes from the PC cannot make the sound late.** It takes in at most 32 events per 1.3 ms block, and
-  the PC waits while too many are queued, so none are lost either. The C++ version missed its deadline with 120 events on
-  top of 16 Prisoner notes.
-- **The console recovers when the PC sets up the USB device again** without resetting it. In the emulator the C++ version lost a
-  packet there.
+## What the player notices
+- **A key is heard sooner.** The audio core starts on each block as late as its load allows, so it hears newer keys, and the
+  keys are scanned twice as often.
+- **Bass notes keep ringing under the pedal.** When all voices are in use, the one that is missed least ends early: the
+  quietest, with the lowest ringing note counted double. The C++ version ends the oldest, which is often the bass.
+- **Loud held chords no longer growl.** The limiter used to come up and drop again several times a second between the beats of
+  a chord. Below about volume 75 nothing changes.
+- **Piano notes from the PC are as loud as they are played.** Velocity 100 sounds as before.
+- **Keys keep playing while the button is held,** apart from the two that set the volume.
+- **It is ready almost at once.** The piano samples are checked while everything else already runs.
+
+## What it does right
+- **The PC and the player no longer disturb each other.** All notes off, or a PC that sleeps or leaves, ends only the PC's own
+  notes. A PC that comes back is told what sounds, and gets no backlog of old notes. A program that sends the player's notes
+  straight back does not strike the string twice.
+- **Pitch bend from the PC works** for Theremin and Prisoner.
+- **A note never starts with an old bend of the hand,** and a chord lifted unevenly under a hand no longer stops and starts.
+- **The sensor recovers from a fault at any moment of its set-up.** The C++ version can fail to find it again until the power
+  is cut.
+- **Settings are saved once, a second after the last change.** The C++ version means to do this, but writes every step of the
+  volume to flash.
+- **A flood of notes from the PC cannot make the sound late,** and none are lost: the PC waits while too many are queued. The C++
+  version missed its deadline with 120 events on top of 16 Prisoner notes.
+- **A crash restarts the board at once,** and `i` on the console shows where it was. The audio core's stack has a guard, so an
+  overflow does this too instead of corrupting memory. The watchdog covers the start as well.
+- **The console recovers when the PC sets up the USB device again** without resetting it.
 - **The compiler checks what C++ leaves to care:** who may use which peripheral, what the two cores share, and reading outside
   an array. Direct hardware access is confined to small `unsafe` blocks.
-- **The audio core's stack has a guard,** so an overflow restarts the board instead of corrupting memory.
 - It builds with one tool, without the Pico SDK or an Arm toolchain.
 
 ## What the C++ version does better
-- It has been played by hand on the real board for longer.
-- It needs less of the audio core for Organ, Piano and Theremin, and is smaller.
+- It has been played by hand on the real board for longer, and is half the size.
 - It rests on Raspberry Pi's own SDK and on TinyUSB, which far more people use than the Rust equivalents.
+- Its synth is all plain C++. The Rust version's inner loops are hand-written assembly, which is why it is so much faster. The
+  same loops in plain Rust stay next to them, run on a PC, and are the reference in the tests.
 
-## Small differences
-- USB appears after the check of the piano samples, about 0.2 s later than in the C++ version. The sound does not wait.
-- The key-matrix probe shows the piano's USB name, and a MIDI port that stays silent.
-- `render` on a PC now matches the board exactly. The C++ tool was off by one step in three entries of the sine table,
-  because PCs round differently.
+## How it was checked
 
-## A weakness both share
-If a data wire to the distance sensor drops out for a moment during its set-up, while the sensor keeps its power, both versions
-can fail to find it again until the power is cut. Unplugging the whole sensor is fine. Everything else keeps playing.
+| Checked | Result |
+|---|---|
+| Synth against the C++ one, 3.7 hours of random ordinary playing in all sounds | Every sample identical |
+| Hand tracking, button and MIDI against C++, 33 million steps | Identical |
+| Saved settings against C++, 100,000 simulated power cuts | Every byte identical |
+| Each assembly loop against plain Rust, on the emulated chip, over 10,000 blocks | Identical |
+| The finished firmware on the emulated board | All 132 checks |
 
-## Still to be checked on the real board
-Unplugging the sensor while playing, and a run of several hours. To go back to the C++ version, run
-`scripts\flash.ps1`.
+"Ordinary" is what the changes above leave alone: at most 16 notes at once, not too loud, and played on the keys.

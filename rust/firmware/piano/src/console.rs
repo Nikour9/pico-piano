@@ -99,7 +99,7 @@ impl Console {
             b'l' => {
                 set_load(piano, true);
                 self.load_until = Some(after(SECOND_US));
-                piano.usb.print(format_args!("16 voices for 1 s\n"));
+                piano.usb.print(format_args!("{VOICE_COUNT} voices for 1 s\n"));
             }
             b's' => {
                 piano.next_sound();

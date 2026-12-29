@@ -132,7 +132,7 @@ build\host\tools\render\render.exe build/piano/rich.bin build/piano/demo.txt bui
 | `tests/` | PC tests, built to stop on any arithmetic overflow |
 | `tools/` | Piano sample tools and the offline renderer |
 | `data/` | Key presses recorded from the real keybed; a test checks the key map against them |
-| `rust/` | [The whole firmware again in Rust](rust/README.md), with the same sound |
+| `rust/` | [The whole firmware again in Rust](rust/README.md), by now ahead of the original |
 | `docs/` | [Rust against C++](docs/rust-comparison.md), [target piano sound](docs/piano-target.md), [fixing a speaker buzz](docs/speaker-buzz.md) |
 
 | Flash offset | Contents |

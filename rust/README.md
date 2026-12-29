@@ -1,8 +1,8 @@
 # pico-piano in Rust
 
-The whole firmware again in Rust, next to the C++ it was ported from. It plays the same sound, sample for sample, answers
-the same console commands, reads the same saved settings and piano samples, and shows up as the same USB device.
-[How the two compare](../docs/rust-comparison.md).
+The whole firmware in Rust, next to the C++ it was ported from and by now ahead of it: quicker, with twice as many notes
+at once and fewer faults. Ordinary playing still sounds the same, sample for sample. It reads the same saved settings and
+piano samples and shows up as the same USB device. [What is different](../docs/rust-comparison.md).
 
 It runs directly on the hardware, without an operating system or async framework, as the C++ does.
 
@@ -29,14 +29,14 @@ board:
 | Command | What it does |
 |---|---|
 | `cargo test` | The PC tests, stopping on any arithmetic overflow |
-| `cargo run --release -p parity 60` | Plays random music to the C++ and the Rust core and compares every sample. Needs a C++ compiler |
+| `cargo run --release -p parity 60` | Plays random but ordinary music to the C++ and the Rust core and compares every sample. Needs a C++ compiler |
 | `node emulator/check.mjs b2.bin target/piano.uf2` | Runs the finished firmware on an emulated board: keys, sensor, USB, faults, restarts |
-| `node emulator/compare.mjs b2.bin a.uf2 b.uf2` | Compares what two firmwares send to the amplifier |
+| `node emulator/compare.mjs b2.bin a.uf2 b.uf2` | Compares what two firmwares send to the amplifier, for changes that should not be heard |
 | `node emulator/loops.mjs b2.bin target/loops.uf2` | Runs the synth's assembly loops against the plain Rust ones on random and extreme numbers. Takes a minute |
 | `node emulator/cpu.mjs` | Tests the emulated processor's fast path. Run it after changing `cpu.mjs` |
 
 The emulator needs Node 22, `npm ci` in `emulator/`, and `b2.bin`, the
-[RP2040's boot ROM](https://github.com/raspberrypi/pico-bootrom-rp2040/releases). `check.mjs` takes about a minute on two
+[RP2040's boot ROM](https://github.com/raspberrypi/pico-bootrom-rp2040/releases). `check.mjs` takes about two minutes on four
 processor cores. Name parts after the firmware to run only those, such as `keys usb`.
 
 It also reports what the real chip would not forgive, such as reading the flash while it is written, a misaligned access or a
