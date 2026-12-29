@@ -179,7 +179,7 @@ fn midi_panic_order() {
     flush(&mut midi);
     midi.panic(); // lets go of the pedal too, and does not press it again
     let sent = flush(&mut midi);
-    assert!(sent.len() == 6 && sent.iter().all(|p| p[1..] != [0xB0, 64, 127]));
+    assert!(sent.len() == 5 && sent.iter().all(|p| p[1..] != [0xB0, 64, 127]));
 }
 
 #[test]

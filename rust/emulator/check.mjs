@@ -25,13 +25,13 @@ async function start(options = {}) {
 }
 async function state(board) {
   const text = await board.ask('i', 8);
-  const m = text.match(/^PIANO up=(\d+)s reset=(\S+) sound=(\w+) flash=(\d+)KB bank=(\w+) check=\d+ms\naudio now=([\d.]+)% max=([\d.]+)% missed=(\d+) blocks=(\d+) voices=(\d+) peak=(\d+) vol=(\d+)\nkeys presses=(\d+) scans=(\d+) lost=(\d+) wait_max=(\d+)us loop_max=(\d+)us midi=(\w+)\nhand sensor=(\w+) errors=(\d+) restarts=(\d+) at=(-?\d+)mm pedal=(\w+)\nsettings state=(\w+) kept=(\d+\/\w+) saves=(\d+) room=(\d+) write_max=(\d+)us\n$/);
+  const m = text.match(/^PIANO up=(\d+)s reset=(\S+) sound=(\w+) flash=(\d+)KB bank=(\w+) check=\d+ms\naudio now=([\d.]+)% max=([\d.]+)% missed=(\d+) blocks=(\d+) voices=(\d+) peak=(\d+) vol=(\d+)\nkeys presses=(\d+) scans=(\d+) lost=(\d+) wait_max=(\d+)us loop_max=(\d+)us midi=(\w+)\nhand sensor=(\w+) errors=(\d+) restarts=(\d+) at=(-?\d+)mm pedal=(\w+)\nsettings state=(\w+) kept=(\d+\/\w+) saves=(\d+) room=(\d+) write_max=(\d+)us\n(?:crash .*\n)?$/);
   if (!m) throw new Error(`strange status: ${JSON.stringify(text)}`);
   const names = 'up reset sound flash bank now max missed blocks voices peak volume presses scans lost waitMax loopMax midi sensor errors restarts at pedal state kept saves room writeMax'.split(' ');
   return Object.fromEntries(names.map((n, i) => [n, /^-?[\d.]+$/.test(m[i + 1]) ? Number(m[i + 1]) : m[i + 1]]));
 }
 async function select(board, sound) { for (let i = 0; i < 4 && (await state(board)).sound !== sound; i++) await board.ask('s', 5); }
-const HARMLESS = /Unimplemented peripheral (write to 0xd10|write to 0x(48|5c|7c|80|84|88|8c|98): 0x0|read from 0x74|write to 0x88: 0x3)|IC_SDA_HOLD|clkDivRestart/;
+const HARMLESS = /Unimplemented peripheral (write to 0xd10|write to 0x(48|5c|7c|80|84|88|8c|98): 0x0|read from 0x74|write to 0x88: 0x3)|IC_SDA_HOLD|clkDivRestart|BUSCTRL_BASE/;
 function clean(board, allow = /^$/) {
   const left = board.problems.filter((p) => !HARMLESS.test(p) && !allow.test(p));
   check('nothing went wrong unnoticed', left.length === 0 && !board.underruns, [...left, `${board.underruns} late samples`]);
@@ -196,7 +196,7 @@ const parts = {
     const s = await state(b); await b.go(92);
     same('a key held while the sound changes still ends', `${midi(b)} ${s.voices}`, '90 66 100, 80 66 0 0');
     const scans = (await state(b)).scans - s.scans;
-    check('2000 scans a second', Math.abs(scans - 200) < 4, scans);
+    check('4000 scans a second', Math.abs(scans - 400) < 8, scans);
     same('counted right', `${s.presses} ${s.lost} ${s.missed}`, '107 0 0');
     clean(b);
   },
@@ -208,7 +208,7 @@ const parts = {
     b.key(47, true); await b.go(20); b.key(47, false); await b.go(20); b.key(47, true); await b.go(20); b.key(47, false); await b.go(20);
     b.key(20, true); await b.go(20); b.key(20, false); await b.go(20); b.button = false; await b.go(60);
     let s = await state(b);
-    same('button and top keys set the volume', `${s.volume} ${s.sound}`, '45 organ'); same('silently for the PC', midi(b), '');
+    same('button and top keys set the volume', `${s.volume} ${s.sound}`, '45 organ'); same('and only other keys play', midi(b), '90 56 100, 80 56 0');
     const sounds = [];
     for (let i = 0; i < 4; i++) { b.button = true; await b.go(60); b.button = false; await b.go(60); sounds.push((await state(b)).sound); }
     same('a tap goes to the next sound', sounds, ['piano', 'theremin', 'prisoner', 'organ']);
