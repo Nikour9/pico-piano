@@ -91,6 +91,21 @@ fn mul_q15(a: i32, q15: i32) -> i32 {
     (a >> 15) * q15 + (((a & 0x7FFF) * q15) >> 15)
 }
 
+/// `(a << 16) / b` for two of `NOTE_STEP`. Bit by bit, because a division of 64 bits takes this processor
+/// three times as long. Nothing overflows: notes stay below 2^31.
+fn ratio_q16(a: u32, b: u32) -> u32 {
+    let (mut ratio, mut rest) = (a / b, a % b);
+    for _ in 0..16 {
+        ratio <<= 1;
+        rest <<= 1;
+        if rest >= b {
+            rest -= b;
+            ratio |= 1;
+        }
+    }
+    ratio
+}
+
 /// Square-law volume, 0..100 to Q24. Full volume is a gain of 2, which puts one organ note about 8 dB
 /// below the limiter and lets it hold back big chords.
 const fn volume_gain(percent: u8) -> i32 {
@@ -428,15 +443,13 @@ impl<'a> Synth<'a> {
             v.step = NOTE_STEP[usize::from(note)] >> patch.cycles_log2;
         } else {
             let Some(zone) = self.piano_bank.as_ref().and_then(|bank| bank.zone_for(note)) else { return };
-            // Ratio of two note frequencies in Q16. One division: they are slow at this width.
-            let root = u64::from(NOTE_STEP[usize::from(zone.root_note & 0x7F)]);
-            let step = (u64::from(NOTE_STEP[usize::from(note)]) << 16)
-                / (root * u64::from(zone.rate_divider.max(1)));
-            if step > u64::from(MAX_SAMPLE_STEP) {
+            let root = NOTE_STEP[usize::from(zone.root_note & 0x7F)];
+            let step = ratio_q16(NOTE_STEP[usize::from(note)], root) / u32::from(zone.rate_divider.max(1));
+            if step > MAX_SAMPLE_STEP {
                 return;
             }
             v.zone = Some(zone);
-            v.step = step as u32;
+            v.step = step;
         }
         v.patch = patch;
         v.age = self.next_age;
@@ -804,4 +817,27 @@ fn render_partials(v: &mut Voice, bus: &mut Bus, pitch: i32, next_step: u32) {
     v.step = next_step;
     v.phase = run.phase;
     v.last = run.last;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_arithmetic_matches_64_bits() {
+        for (&a, &b) in NOTE_STEP.iter().flat_map(|a| NOTE_STEP.iter().map(move |b| (a, b))) {
+            assert_eq!(u64::from(ratio_q16(a, b)), (u64::from(a) << 16) / u64::from(b));
+        }
+        let mut x = 1u32;
+        for _ in 0..1_000_000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (level, q15) = (x as i32 >> 7, (x % 32_769) as i32);
+            assert_eq!(i64::from(mul_q15(level, q15)), (i64::from(level) * i64::from(q15)) >> 15);
+        }
+        for pitch in 0..126 << 16 {
+            let (note, fraction) = ((pitch >> 16) as usize, pitch as u64 & 0xFFFF);
+            let (low, high) = (u64::from(NOTE_STEP[note]), u64::from(NOTE_STEP[note + 1]));
+            assert_eq!(u64::from(step_for(pitch)), low + ((high - low) * fraction >> 16));
+        }
+    }
 }
