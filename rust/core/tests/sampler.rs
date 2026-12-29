@@ -195,7 +195,7 @@ fn bad_banks_are_refused() {
 fn the_pedal_keeps_the_bass() {
     let mut r = rig();
     r.send(SynthEvent::Pedal(true));
-    let mut tap = |r: &mut Rig, note: u8| {
+    let tap = |r: &mut Rig, note: u8| {
         r.on(note);
         r.blocks(20);
         r.off(note);
@@ -244,4 +244,23 @@ fn a_bank_with_wrong_zones_is_silent() {
         assert!(r.peak() < 9_000);
         assert_eq!(r.synth.active_voices(), 0);
     }
+}
+
+#[test]
+fn notes_from_the_pc_have_dynamics_and_no_echo() {
+    let play = |events: &[SynthEvent]| {
+        let mut r = rig();
+        events.iter().for_each(|&event| r.send(event));
+        r.run(0.05);
+        (r.peak(), r.synth.active_voices())
+    };
+    let key = SynthEvent::NoteOn { note: 60, source: FROM_KEYS };
+    let pc = |velocity| SynthEvent::UsbNote { note: 60, velocity };
+    let (by_hand, _) = play(&[key]);
+    assert_eq!(play(&[pc(100)]).0, by_hand);
+    for (velocity, share) in [(127, 1.44), (64, 0.525), (32, 0.211), (1, 0.005)] {
+        let got = f64::from(play(&[pc(velocity)]).0) / f64::from(by_hand);
+        assert!((got - share).abs() < 0.01, "velocity {velocity}: {got}");
+    }
+    assert_eq!(play(&[key, pc(100)]), (by_hand, 1)); // sent straight back: one strike
 }

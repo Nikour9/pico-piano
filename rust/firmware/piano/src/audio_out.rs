@@ -211,7 +211,10 @@ impl Core1 {
             }
             // A new note depends on it, and core 0 sets it before it sends the note.
             self.synth.set_bend(Bend::unpack(BEND.load(Relaxed)));
-            let starts = matches!(event, SynthEvent::NoteOn { .. } | SynthEvent::Chime(_));
+            let starts = matches!(
+                event,
+                SynthEvent::NoteOn { .. } | SynthEvent::UsbNote { .. } | SynthEvent::Chime(_)
+            );
             spare = spare.saturating_sub(if starts { NEW_VOICE } else { EVENT });
             self.synth.handle(event);
             self.taken = self.taken.wrapping_add(1);

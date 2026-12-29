@@ -372,7 +372,9 @@ impl<'a> Piano<'a> {
                 self.audio.send(SynthEvent::UsbBend(up));
             }
             match (status & 0xF0, first) {
-                (0x90, note) if second != 0 => self.note(note, true, FROM_USB, 0),
+                (0x90, note) if second != 0 => {
+                    self.audio.send(SynthEvent::UsbNote { note, velocity: second });
+                }
                 (0x80 | 0x90, note) => self.note(note, false, FROM_USB, 0),
                 (0xB0, 64) => self.set_usb_pedal(second >= 64),
                 (0xB0, 121) => self.set_usb_pedal(false), // reset all controllers

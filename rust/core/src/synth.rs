@@ -56,6 +56,11 @@ pub enum SynthEvent {
         note: u8,
         source: u8,
     },
+    /// From the PC. The piano answers to how hard it is played.
+    UsbNote {
+        note: u8,
+        velocity: u8,
+    },
     /// Silence, whoever holds the notes.
     AllOff,
     /// This holder lets go of everything.
@@ -232,6 +237,7 @@ struct Voice {
     holders: u8,
     /// Only the PC held it last.
     from_pc: bool,
+    gain: i32, // Q15
 }
 
 const IDLE: Voice = Voice {
@@ -255,6 +261,7 @@ const IDLE: Voice = Voice {
     note: 0,
     holders: 0,
     from_pc: false,
+    gain: 0,
 };
 
 impl Voice {
@@ -401,7 +408,18 @@ impl<'a> Synth<'a> {
 
     pub fn handle(&mut self, event: SynthEvent) {
         match event {
-            SynthEvent::NoteOn { note, source } => self.note_on(note & 0x7F, source, self.sound),
+            SynthEvent::NoteOn { note, source } => {
+                self.note_on(note & 0x7F, source, self.sound, self.sound.gain);
+            }
+            SynthEvent::UsbNote { note, velocity } => {
+                let mut gain = self.sound.gain;
+                if self.sound.table.is_none() {
+                    // 100 sounds like a key of this instrument, 127 is 3 dB louder, 64 is 6 dB softer.
+                    let v = i32::from(velocity.min(127));
+                    gain = gain * (v * (v + 100) / 20) / 1000;
+                }
+                self.note_on(note & 0x7F, FROM_USB, self.sound, gain);
+            }
             SynthEvent::NoteOff { note, source } => self.note_off(note & 0x7F, source),
             SynthEvent::AllOff => {
                 for v in &mut self.voices {
@@ -417,7 +435,7 @@ impl<'a> Synth<'a> {
                     self.let_go(i, source);
                 }
             }
-            SynthEvent::Chime(note) => self.note_on(note & 0x7F, 0, &CHIME),
+            SynthEvent::Chime(note) => self.note_on(note & 0x7F, 0, &CHIME, CHIME.gain),
             SynthEvent::Volume(percent) => self.volume_target = volume_gain(percent),
             SynthEvent::UsbBend(up) => self.usb_bend.target = i32::from(up) << 8,
             // Notes already sounding keep the sound they started with.
@@ -451,7 +469,23 @@ impl<'a> Synth<'a> {
             .filter(|v| self.block.wrapping_sub(v.started) > CHORD_BLOCKS)
     }
 
-    fn note_on(&mut self, note: u8, mut source: u8, patch: &'static Patch) {
+    fn note_on(&mut self, note: u8, mut source: u8, patch: &'static Patch, gain: i32) {
+        // A program that sends the player's notes straight back does not strike the string again.
+        const ECHO_BLOCKS: u32 = 38; // 50 ms
+        if source == FROM_USB && patch.table.is_none() {
+            let block = self.block;
+            let echo = |v: &&mut Voice| {
+                v.note == note
+                    && v.plays(patch)
+                    && v.sounding()
+                    && v.holders & FROM_KEYS != 0
+                    && block.wrapping_sub(v.started) < ECHO_BLOCKS
+            };
+            if let Some(v) = self.voices.iter_mut().find(echo) {
+                v.holders |= FROM_USB;
+                return;
+            }
+        }
         if patch.lead {
             for v in self.voices.iter_mut().filter(|v| v.stage == Stage::Release && v.plays(patch)) {
                 v.damped = true;
@@ -481,11 +515,11 @@ impl<'a> Synth<'a> {
             self.next_age = self.next_age.wrapping_add(1);
             return;
         }
-        self.start_voice(note, source, patch);
+        self.start_voice(note, source, patch, gain);
     }
 
     #[inline(never)]
-    fn start_voice(&mut self, note: u8, source: u8, patch: &'static Patch) {
+    fn start_voice(&mut self, note: u8, source: u8, patch: &'static Patch, gain: i32) {
         // A stolen organ voice carries its phase and level into the new note, which keeps the waveform
         // continuous. Any other stolen voice is cut and its last value faded out.
         let (zone, step) = if patch.table.is_some() {
@@ -530,7 +564,8 @@ impl<'a> Synth<'a> {
         }
         v.note = note;
         v.holders = source;
-        v.loud = patch.gain; // until it has been heard
+        v.gain = gain;
+        v.loud = gain; // until it has been heard
     }
 
     fn note_off(&mut self, note: u8, source: u8) {
@@ -585,7 +620,7 @@ impl<'a> Synth<'a> {
         let (mut least, mut picked, mut picked_age) = (i32::MAX, 0, 0);
         for (i, v) in self.voices.iter().enumerate() {
             let missed = if v.stage == Stage::Release {
-                v.loud.min(mul_q15(v.level, v.patch.gain)) / 4 // ends soon anyway
+                v.loud.min(mul_q15(v.level, v.gain)) / 4 // ends soon anyway
             } else {
                 let held = if v.holders == 0 { 0 } else { UNDER_A_FINGER };
                 // Steady sounds are equally loud: there the oldest goes.
@@ -675,7 +710,7 @@ impl<'a> Synth<'a> {
         if next < before {
             for (i, part) in (0..).zip(bus.as_chunks::<PART>().0) {
                 let peak = part.iter().fold(0, |peak, s| s.abs().max(peak));
-                if (peak >> 2) * (before >> 2) >> 8 > Self::CEILING {
+                if ((peak >> 2) * (before >> 2)) >> 8 > Self::CEILING {
                     let fits = Self::CEILING * UNITY / peak;
                     slope = slope.min(((fits - before) << 12) / (PART as i32 * i + 1));
                 }
@@ -818,13 +853,13 @@ fn render_voice(v: &mut Voice, bus: &mut Bus, hand: &Hand, bank: Option<&SampleB
         v.level = ONE;
         v.stage = Stage::Decay;
     }
-    let from = mul_q15(v.level, v.patch.gain);
+    let from = mul_q15(v.level, v.gain);
     v.level = next_level(v);
     if v.patch.lead {
         render_partials(v, bus, pitch, next_step);
         return;
     }
-    let slope = (mul_q15(v.level, v.patch.gain) - from) / FRAMES;
+    let slope = (mul_q15(v.level, v.gain) - from) / FRAMES;
     if let Some(zone) = v.zone {
         render_sample(v, bus, zone, bank, from, slope);
     } else if let Some(table) = v.patch.table {
@@ -886,7 +921,7 @@ fn render_partials(v: &mut Voice, bus: &mut Bus, pitch: i32, next_step: u32) {
     let (high_pitch, high) = &TONES[upper];
     let mix = (pitch - low_pitch) / ((high_pitch - low_pitch) >> 12); // Q12
 
-    let amp = mul_q15(v.level, v.patch.gain) >> 8; // finer steps than the output, for smooth fades
+    let amp = mul_q15(v.level, v.gain) >> 8; // finer steps than the output, for smooth fades
     let mut run = PartialsRun {
         phase: v.phase,
         step: v.step,
