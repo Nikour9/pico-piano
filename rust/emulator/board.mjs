@@ -2,16 +2,24 @@
 // Two cores, the flash chip's own commands, the DMA checksum unit, exact I2S pacing, a keybed,
 // a VL53L0X, and a USB host that speaks serial and MIDI.
 import fs from 'node:fs';
-import { CortexM0Core } from './node_modules/rp2040js/dist/esm/cortex-m0-core.js';
 import { RP2040 } from './node_modules/rp2040js/dist/esm/rp2040.js';
 import { RPPPB } from './node_modules/rp2040js/dist/esm/peripherals/ppb.js';
 import { BasePeripheral } from './node_modules/rp2040js/dist/esm/peripherals/peripheral.js';
+import { RPPIO } from './node_modules/rp2040js/dist/esm/peripherals/pio.js';
 import { RPSIO } from './node_modules/rp2040js/dist/esm/sio.js';
+import { FastCore } from './cpu.mjs';
 
 export const FLASH_BYTES = 4 << 20;
 const ROWS = [21, 20, 1, 2, 0, 4, 3, 5, 6];
 const LOW = [22, 16, 17, 15, 14, 12], HIGH = [7, 8, 9, 10, 11, 12];
 const LOAD_ADDRESS = 0x20041f00;
+const SDA = 18, SCL = 19, BCLK = 26, LRCLK = 27, DIN = 28;
+const SIO = 5, I2C = 3, PIO0 = 6; // what a pin is used for
+// Which bit of the reset controller holds which peripheral.
+const HOLDS = new Map(Object.entries({
+  0x4004c: 0, 0x40030: 1, 0x50000: 2, 0x40044: 3, 0x40048: 4, 0x40014: 5, 0x40018: 6, 0x4001c: 8, 0x40020: 9, 0x50200: 10, 0x50300: 11, 0x40028: 12, 0x4002c: 13,
+  0x40050: 14, 0x4005c: 15, 0x4003c: 16, 0x40040: 17, 0x40004: 18, 0x40000: 19, 0x4006c: 20, 0x40054: 21, 0x40034: 22, 0x40038: 23, 0x50110: 24,
+}).map(([base, bit]) => [Number(base), bit]));
 
 export function loadUf2(file, flash) {
   const d = fs.readFileSync(file);
@@ -74,6 +82,7 @@ class Sensor {
   constructor(board) {
     this.board = board; this.regs = Array.from({ length: 8 }, () => new Uint8Array(256));
     this.page = 0; this.power = true; this.jammed = false; this.quiet = false;
+    this.holding = 0; // clock pulses until it lets go of the data wire, if it was cut off in the middle of a byte
     this.mm = 8190; this.status = 6; this.signal = 40; this.measuring = false; this.next = 0; this.pointer = 0; this.first = true;
   }
   // Pulling the plug also cuts its power, so it forgets everything.
@@ -101,9 +110,16 @@ class Sensor {
   }
   attach(i2c, clock) {
     this.log = [];
-    const later = (fn) => { if (this.jammed) return; const life = i2c.life; clock.createAlarm(() => { if (i2c.life === life) fn(); }).schedule(90_000); };
+    const { gpio } = this.board.rp, wires = [gpio[SDA], gpio[SCL]];
+    const us = (cycles) => cycles * 1e6 / this.board.rp.clkSys, low = () => us(i2c.sclLowPeriod + 1), high = () => us(i2c.sclHighPeriod + i2c.spikelen + 7);
+    const later = (fn) => { if (this.jammed || this.holding) return; const life = i2c.life; clock.createAlarm(() => { if (i2c.life === life) { fn(); this.board.rouse(); } }).schedule(9000 * (low() + high())); };
     i2c.onStart = () => i2c.completeStart();
-    i2c.onConnect = (address, mode) => later(() => { this.first = mode === 0; i2c.completeConnect(this.plugged && address === 0x29); });
+    i2c.onConnect = (address, mode) => {
+      if (low() < 1.3 || high() < 0.6) this.board.problem(`I2C clock is too fast for the sensor: ${low().toFixed(1)} us low, ${high().toFixed(1)} us high`);
+      if (!wires.every((w) => w.pullupEnabled)) this.board.problem('I2C wires without pull-ups');
+      const connected = wires.every((w) => w.functionSelect === I2C && w.inputEnable && !w.outputDisable);
+      later(() => { this.first = mode === 0; i2c.completeConnect(connected && this.plugged && address === 0x29); });
+    };
     i2c.onWriteByte = (v) => later(() => {
       if (this.first) { this.pointer = v; this.first = false; } else { this.log.push([this.pointer, v]); this.put(this.pointer++ & 255, v); }
       i2c.completeWrite(this.plugged);
@@ -148,7 +164,7 @@ class UsbHost {
   bufferOf(ep, out) { return ep ? this.memory.getUint32(8 * ep + (out ? 4 : 0), true) & 0xffc0 : 0x100; }
   done(ep, out, at, control) {
     this.memory.setUint32(at, control, true);
-    this.usb.indicateBufferReady(ep, out);
+    this.usb.indicateBufferReady(ep, out); this.board.rouse();
   }
   serve(ep, out) {
     if (!this.plugged) return;
@@ -196,7 +212,7 @@ class UsbHost {
     // A new request ends whatever was under way.
     for (const at of [0x80, 0x84]) this.memory.setUint32(at, this.memory.getUint32(at, true) & ~ARMED, true);
     this.usb.epStallArm = 0;
-    this.usb.sendSetupPacket(new Uint8Array([j.type, j.request, j.value & 255, j.value >> 8, j.index & 255, j.index >> 8, j.length & 255, j.length >> 8]));
+    this.usb.sendSetupPacket(new Uint8Array([j.type, j.request, j.value & 255, j.value >> 8, j.index & 255, j.index >> 8, j.length & 255, j.length >> 8])); this.board.rouse();
     this.board.after(500_000, () => { if (this.job === j) { this.board.problem(`USB: no answer to request ${j.type}/${j.request}/${j.value}`); this.finish(null); } });
   }
   finish(result) {
@@ -237,6 +253,7 @@ export class Board {
     this.flash = new Uint8Array(16 << 20).fill(0xff);
     for (const f of uf2) loadUf2(f, this.flash);
     if (bank) this.flash.set(bank, 0x40000);
+    this.nap = 100; // microseconds; 0 to run every turn of the main loop
     this.pressed = new Set(); this.button = false; this.audio = []; this.record = true; this.boots = 0; this.problems = []; this.flashLog = [];
     this.onFault = onFault;
     this.sensor = new Sensor(this);
@@ -262,18 +279,28 @@ export class Board {
     this.xipOff = false; this.underruns = 0; this.missedReads = 0;
 
     // Two cores, each with its own interrupt controller, divider and mailbox.
-    const second = new CortexM0Core(rp);
-    this.cores = [rp.core, second];
+    this.cores = [new FastCore(rp), new FastCore(rp)];
+    const second = this.cores[1];
+    for (const c of this.cores) c.attach();
+    rp.core = this.cores[0];
     this.lowestStack = [Infinity, Infinity];
     this.ppbs = [rp.ppb, null];
     rp.core = second; this.ppbs[1] = new RPPPB(rp, 'PPB1'); rp.core = this.cores[0];
     for (const [n, ppb] of this.ppbs.entries()) {
       const read = ppb.readUint32.bind(ppb), core = this.cores[n];
-      // The memory protection unit only remembers its settings here; `lowestStack` says how deep each stack went.
+      // Of the memory protection unit only the guard below a stack is emulated: one region, no access.
       const guard = new Map([[0xd90, 0x800], [0xd94, 0], [0xd98, 0], [0xd9c, 0], [0xda0, 0]]);
       const write = ppb.writeUint32.bind(ppb);
       ppb.readUint32 = (o) => (o === 0x18 ? -core.t & 0xffffff : guard.has(o) ? guard.get(o) : read(o));
-      ppb.writeUint32 = (o, v) => { if (guard.has(o)) guard.set(o, v >>> 0); else write(o, v); };
+      ppb.writeUint32 = (o, v) => {
+        if (!guard.has(o)) { write(o, v); return; }
+        guard.set(o, v >>> 0);
+        const from = guard.get(0xd9c) & ~255, what = guard.get(0xda0), part = [0, 1, 2, 3, 4, 5, 6, 7].find((i) => !(what >> 8 + i & 1));
+        if (guard.get(0xd94) & 1 && what & 1) {
+          if ((what & 0x3f) !== 0x0f || what >> 24 & 7) this.problem('this memory protection is not emulated');
+          core.guardFrom = from + part * 32 - 0x20000000; core.guardEnd = core.guardFrom + 32;
+        }
+      };
     }
     const mail = [[], []];
     const share = rp.sio, own = [0, 1].map(() => new RPSIO({ core: { cycles: 0 }, gpio: [] }));
@@ -290,11 +317,20 @@ export class Board {
       const me = rp.core === second ? 1 : 0;
       if (o === 0x50) return;
       if (o === 0x54) { mail[1 - me].push(v >>> 0); this.wake(this.cores[1 - me]); return; }
-      if (o === 0x24) { share.gpioOutputEnable |= v; return; }
-      if (o === 0x28) { share.gpioOutputEnable &= ~v; return; }
+      if (o >= 0x10 && o < 0x30) {
+        // The wires of the keybed are long: a new level can be read only after a moment.
+        const before = this.pins(), was = share.gpioOutputEnable;
+        if (o === 0x24) share.gpioOutputEnable |= v; else if (o === 0x28) share.gpioOutputEnable &= ~v; else shareWrite(o, v);
+        if (share.gpioOutputEnable & ~was & 1 << SCL && this.sensor.holding && !(share.gpioValue >> SCL & 1)) this.sensor.holding--;
+        this.before = before; this.movedAt = this.micros;
+        return;
+      }
       if (o >= 0x60 && o < 0x100) own[me].writeUint32(o, v); else shareWrite(o, v);
     };
-    rp.setInterrupt = (irq, on) => { for (const c of this.cores) c.setInterrupt(irq, on); };
+    rp.setInterrupt = (irq, on) => {
+      for (const c of this.cores) c.setInterrupt(irq, on);
+      if (on && this.cores[0].enabledInterrupts >>> irq & 1) this.rouse(false);
+    };
 
     // Flash chip, and the boot ROM routines that erase and program it.
     this.ioQspi = rp.peripherals[0x40018] = new Registers(rp, 'IO_QSPI');
@@ -319,7 +355,7 @@ export class Board {
         const offset = r[0], size = r[1];
         if (offset % 4096 || size % 4096 || offset + size > FLASH_BYTES) this.problem(`bad erase ${offset.toString(16)}+${size}`);
         this.flash.fill(0xff, offset, offset + size); this.flashLog.push(['erase', offset, size]);
-        return (size / 4096) * 2000;
+        return (size / 4096) * 45_000;
       }],
       [at('RP'), (r) => {
         if (!this.xipOff) this.problem('program while flash is mapped');
@@ -327,7 +363,7 @@ export class Board {
         if (offset % 256 || size % 256) this.problem(`bad program ${offset.toString(16)}+${size}`);
         for (let i = 0; i < size; i++) this.flash[offset + i] &= rp.readUint8(from + i);
         this.flashLog.push(['program', offset, size]);
-        return (size / 256) * 150;
+        return (size / 256) * 400;
       }],
       [at('UB'), () => { this.bootloader = true; }],
     ]);
@@ -352,15 +388,19 @@ export class Board {
       for (const fifo of [i2c.rxFIFO, i2c.txFIFO]) while (!fifo.empty) fifo.pull();
     };
 
+    this.movedAt = -Infinity;
+    this.watch(rp);
     this.fixDma(rp);
     this.pacedI2s(rp);
     this.sensor.attach(rp.i2c[1], rp.clock);
     this.usb = new UsbHost(this, rp.usbCtrl);
     const dog = rp.peripherals[0x40058];
+    const dogWrite = dog.writeUint32.bind(dog);
+    dog.writeUint32 = (o, v) => { dogWrite(o, v); if (o === 4) this.turned(); };
     dog.onWatchdogTrigger = () => { this.reason = dog.reason; this.wantReset = true; dog.alarm.enable = dog.timer.enable = false; };
 
     // Core 1 waits in the boot ROM. Core 0 runs the boot stage from the image, as the ROM would.
-    for (const c of this.cores) { c.t = 0; c.VTOR = 0; c.SP = this.rom[0]; }
+    for (const [id, c] of this.cores.entries()) Object.assign(c, { id, t: 0, steps: 0, turn: 0, turnAt: 0, dozing: false, napUntil: 0, inside: 0, calls: Array(9).fill(0), VTOR: 0, SP: this.rom[0], busyUntil: null, guardFrom: 0, guardEnd: 0 });
     second.PC = this.rom[1] & ~1;
     sram.set(this.flash.subarray(0, 256), LOAD_ADDRESS - 0x20000000);
     const crc = this.flash.subarray(0, 252); let sum = ~0;
@@ -371,28 +411,88 @@ export class Board {
   }
   wake(core) { core.eventRegistered = true; if (core.waiting) { core.waiting = false; core.t = Math.max(core.t, this.now); } }
 
-  // The level of every pin: pulled up, unless driven low here or through a pressed key.
+  // The level of every pin: as driven here or through a pressed key, otherwise as pulled.
   pins() {
-    const sio = this.rp.sio, driven = sio.gpioOutputEnable, low = driven & ~sio.gpioValue;
-    let pins = 0x3fffffff & ~low;
+    if (this.micros - this.movedAt < 2) return this.before;
+    const { sio, gpio } = this.rp;
+    let ours = 0, pins = 0, readable = 0;
+    for (let i = 0; i < 30; i++) {
+      const { padValue, ctrl } = gpio[i];
+      if ((ctrl & 31) === SIO && !(padValue & 0x80)) ours |= 1 << i;
+      if (padValue & 8) pins |= 1 << i;
+      if (padValue & 0x40) readable |= 1 << i;
+    }
+    const driven = sio.gpioOutputEnable & ours, low = driven & ~sio.gpioValue;
+    pins = (pins | driven) & ~low;
     for (const key of this.pressed) {
       const row = key / 6 | 0;
       if (low >> ROWS[row] & 1) pins &= ~(1 << (row < 3 ? LOW : HIGH)[key % 6]);
     }
-    return this.button ? pins & ~(1 << 13) : pins;
+    return (this.button ? pins & ~(1 << 13) : pins) & readable;
+  }
+  // What the real chip would not forgive.
+  watch(rp) {
+    const hex = (a) => a.toString(16), at = () => `core ${rp.core.id}, pc ${hex(rp.core.PC)}`;
+    const resets = rp.peripherals[0x4000c], answer = resets.readUint32.bind(resets);
+    resets.readUint32 = (o) => (o === 8 ? ~resets.reset & 0x1ffffff : answer(o));
+    resets.reset = 0x1ffffff & ~(1 << 6 | 1 << 9 | 1 << 21); // as the boot ROM leaves it
+    for (const [name, bytes] of [['readUint32', 4], ['readUint16', 2], ['writeUint32', 4], ['writeUint16', 2], ['writeUint8', 1]]) {
+      const access = rp[name].bind(rp), writes = name.startsWith('write');
+      rp[name] = (a, v) => {
+        a >>>= 0;
+        if (a & bytes - 1) this.problem(`${name} at ${hex(a)} is not aligned: a hard fault, ${at()}`);
+        if (a >= 0x40000000 && a < 0x50400000 && resets.reset >> HOLDS.get(a >>> 14 << 2) & 1 && HOLDS.has(a >>> 14 << 2)) this.problem(`${name} at ${hex(a)}, which is held in reset, ${at()}`);
+        if (writes && a < 0x14000000) this.problem(`write to read-only memory at ${hex(a)}, ${at()}`);
+        const inRam = a - 0x20000000;
+        if (writes && inRam >= rp.core.guardFrom && inRam < rp.core.guardEnd) this.problem(`stack overflow, ${at()}`);
+        return access(a, v);
+      };
+    }
+    // Speed needs voltage, and a microsecond is only one if it is made from 12 cycles of the crystal.
+    const volts = rp.peripherals[0x40064];
+    rp.addClockListener((hz) => { if (hz > 133e6 && (volts.readUint32(0) >> 4 & 15) < 0b1100) this.problem(`${hz / 1e6} MHz at too low a voltage`); });
+    const dog = rp.peripherals[0x40058], set = dog.writeUint32.bind(dog);
+    dog.writeUint32 = (o, v) => { set(o, v); if (o === 0x2c && v !== (1 << 9 | 12)) this.problem('the microsecond tick is wrong'); };
+  }
+  // Runs the loaded transmitter on its own for three samples, and listens to its wires like the amplifier.
+  tryTransmitter(pio) {
+    const { rp } = this, real = pio.machines[0];
+    const trial = new RPPIO({ dma: { setDREQ() {}, clearDREQ() {} }, setInterrupt() {}, gpio: [], logger: rp.logger }, 'PIO', 0, 0), m = trial.machines[0];
+    for (const pin of [BCLK, LRCLK, DIN]) if ((rp.gpio[pin].ctrl & 31) !== PIO0 || rp.gpio[pin].outputDisable || !(pio.pinDirections >> pin & 1)) this.problem(`I2S: pin ${pin} is not an output of the transmitter`);
+    trial.instructions.set(pio.instructions);
+    for (const field of ['x', 'y', 'pc', 'outputShiftCount', 'execCtrl', 'shiftCtrl', 'pinCtrl']) m[field] = real[field];
+    const words = [0x80017ffe, 0x12345678, 0xfedc0001];
+    for (const w of words) m.txFIFO.push(w);
+    // The amplifier looks at each rising edge of BCLK. When LRCLK changes, the new side begins one bit later.
+    let was = 0, side = 1, heard = '', starts = [];
+    for (let i = 0; i < 400 && m.cycles < 480; i++) {
+      const cycle = m.cycles; m.step();
+      const now = trial.pinValues, left = !(now >> LRCLK & 1);
+      if (now & ~was & 1 << BCLK) {
+        if (left === !!side) { heard += left ? ' L' : ' R'; side = left ? 0 : 1; if (left) starts.push(cycle); }
+        heard += now >> DIN & 1;
+      }
+      was = now;
+    }
+    const bits = '0' + words.map((w) => w.toString(2).padStart(32, '0')).join('');
+    const want = bits.match(/.{16}/g).map((part, i) => ` ${'LR'[i & 1]}${part}`).join('');
+    if (heard !== want) this.problem(`I2S: the amplifier hears${heard} instead of${want}`);
+    const rate = rp.clkSys / (real.clockDivInt + real.clockDivFrac / 256) / (starts[2] - starts[1]);
+    if (rate !== 48000 || starts[1] - starts[0] !== starts[2] - starts[1]) this.problem(`I2S: ${rate} samples per second`);
   }
   fixDma(rp) {
     const dma = rp.dma, read = dma.readUint32.bind(dma), write = dma.writeUint32.bind(dma);
     let control = 0, value = 0;
-    let seen = -1;
+    let seen = -1, seenAt = 0;
     dma.readUint32 = (o) => {
       if (o === 0x434) return control;
       if (o === 0x438) return value;
       const got = read(o), core = rp.core;
       // The audio core waits here for the next block. Skip to the next thing that happens.
       if (o === 0x400 && core === this.cores[1] && !(got & 3)) {
-        if (seen === core.PC) core.t = Math.max(core.t, this.now + Math.floor(rp.clock.nanosToNextAlarm * rp.clkSys / 1e9));
-        seen = core.PC;
+        // The compiler may have unrolled the loop, so "here again" means close by, a moment later.
+        if (Math.abs(seen - core.PC) < 40 && core.t - seenAt < 40) core.t = Math.max(core.t, this.now + Math.floor(rp.clock.nanosToNextAlarm * rp.clkSys / 1e9));
+        seen = core.PC; seenAt = core.t;
       }
       return got;
     };
@@ -405,6 +505,7 @@ export class Board {
         if ((control >> 5 & 15) !== 1 || !(control >> 10 & 1) || !(control >> 11 & 1) || value >>> 0 !== 0xffffffff || (control >> 1 & 15) !== ch.index) this.problem('unexpected checksum set-up');
         const from = ch.readAddr - 0x10000000, bytes = ch.transCountReload * 4;
         ch.ctrl |= 1 << 24;
+        if (this.xipOff) this.problem('checksum of flash while it is unmapped');
         const done = rp.clock.createAlarm(() => { value = crc32(this.flash.subarray(from, from + bytes)); ch.transCount = 0; ch.ctrl &= ~(1 << 24); dma.intRaw |= 1 << ch.index; });
         done.schedule(bytes * 67.6);
       };
@@ -420,37 +521,73 @@ export class Board {
       else { const w = m.txFIFO.pull(); m.updateDMATx(); if (board.record) { board.audio.push((w << 16) >> 16); if ((w >>> 16) !== (w & 0xffff)) board.problem('left and right differ'); } }
       alarm.schedule((160 * m.clockDivInt * 1e9) / rp.clkSys);
     });
-    pio.run = () => { this.audioStart = this.now; alarm.schedule(0); };
+    pio.run = () => { this.tryTransmitter(pio); this.audioStart = this.now; alarm.schedule(0); };
   }
 
-  // Runs both cores for this many microseconds of board time.
+  // Runs both cores for this many microseconds of board time. The one that is behind goes on until it has
+  // overtaken the other, or until something else is due.
   run(us) {
     let until = this.micros + us;
     while (this.micros < until) {
       if (this.wantReset) { this.wantReset = false; const left = until - this.micros; this.boot(this.rp); until = left; }
-      const { rp, cores } = this, [a, b] = cores, clock = rp.clock, hooks = this.romCalls;
-      const ns = 1e9 / rp.clkSys;
-      for (let i = 0; i < 2000 && !this.wantReset; i++) {
-        const core = a.waiting ? b : b.waiting ? a : a.t <= b.t ? a : b;
-        if (core.waiting) { // both asleep
-          const wait = Math.max(clock.nanosToNextAlarm, 1); clock.tick(wait); this.now += wait / ns; a.t = Math.max(a.t, this.now); b.t = Math.max(b.t, this.now); continue;
-        }
-        if (core.t > this.now) { clock.tick((core.t - this.now) * ns); this.now = core.t; }
-        rp.core = core; rp.ppb = this.ppbs[core === b ? 1 : 0];
-        if (core.waiting) continue;
-        if (core.PC < 0x4000) {
-          const call = hooks.get(core.PC);
-          if (call) { const us = call(core.registers) ?? 0; core.t += us / 1000 * 1e6 / ns + 20; core.PC = core.LR & ~1; if (this.bootloader) return; continue; }
-        }
-        const pc = core.PC;
-        if (this.trace) this.trace(core === b ? 1 : 0, pc, core);
-        core.t += core.executeInstruction();
-        const me = core === b ? 1 : 0, sp = core.registers[13] >>> 0;
-        if (sp < this.lowestStack[me] && sp >= 0x20000000) this.lowestStack[me] = sp;
-        if (core.IPSR === 3 && !this.faulted) { this.faulted = true; this.problem(`hard fault on core ${core === b ? 1 : 0} from ${pc.toString(16)}`); this.onFault?.(); }
+      const { rp } = this, [a, b] = this.cores, clock = rp.clock, ns = 1e9 / rp.clkSys;
+      const core = a.waiting || (!b.waiting && b.t < a.t) ? b : a, other = core === a ? b : a;
+      if (core.waiting) { // both asleep
+        const wait = Math.max(clock.nanosToNextAlarm, 1); clock.tick(wait); this.now += wait / ns;
+        a.t = Math.max(a.t, this.now); b.t = Math.max(b.t, this.now); continue;
       }
-      if (this.rp.clkSys !== this.lastClock) this.lastClock = this.rp.clkSys;
+      const alarm = clock.nextAlarm, due = this.now + clock.nanosToNextAlarm / ns;
+      rp.core = core; rp.ppb = this.ppbs[core.id];
+      do {
+        if (core.t >= due) { clock.tick((core.t - this.now) * ns); this.now = core.t; break; }
+        if (core.t > this.now) { clock.nanosCounter += (core.t - this.now) * ns; this.now = core.t; }
+        this.step(core, ns);
+        if (this.bootloader) return;
+      } while (!core.waiting && (other.waiting || core.t <= other.t) && clock.nextAlarm === alarm && !this.wantReset);
     }
+  }
+  step(core, ns) {
+    const pc = core.PC;
+    if (pc < 0x4000) {
+      const call = this.romCalls.get(pc);
+      if (call) {
+        core.dozing = false;
+        core.busyUntil ??= core.t + (call(core.registers) ?? 0) * 1000 / ns + 20;
+        if (core.interruptsUpdated && core.checkForInterrupts()) return; // interrupts go on meanwhile
+        if (core.t < core.busyUntil) this.doze(core, core.busyUntil);
+        else { core.busyUntil = null; core.PC = core.LR & ~1; }
+        return;
+      }
+    }
+    if (this.trace) this.trace(core.id, pc, core);
+    const inside = core.IPSR !== 0;
+    core.dozing = false;
+    if (inside) core.inside++; else core.steps++;
+    const cycles = core.executeInstruction(); // may itself have moved `t`
+    core.t += cycles;
+    if (inside && core.IPSR === 0) this.returned(core);
+    const sp = core.registers[13];
+    if (sp < this.lowestStack[core.id] && sp >= 0x20000000) this.lowestStack[core.id] = sp;
+    if (core.IPSR === 3 && !this.faulted) { this.faulted = true; this.problem(`hard fault on core ${core.id} from ${pc.toString(16)}`); this.onFault?.(); }
+  }
+  // Core 0 has fed the watchdog, which it does once per turn of the main loop. If this turn was exactly as
+  // long as the one before, nothing is going on: it may rest until an interrupt or the next USB or I2C event.
+  turned() {
+    const core = this.cores[0], length = core.steps - core.turnAt;
+    if (length === core.turn && this.nap) this.doze(core, this.now + this.nap * this.rp.clkSys / 1e6);
+    core.turn = length; core.turnAt = core.steps;
+  }
+  // An interrupt handler has finished. If it did just what it did nine calls ago, when it looked at the same
+  // row of keys, then there is no news, and the rest goes on.
+  returned(core) {
+    core.calls.push(core.inside); core.inside = 0;
+    if (core.calls.shift() === core.calls[8] && core.napUntil > core.t) this.doze(core, core.napUntil);
+  }
+  doze(core, until) { core.t = core.napUntil = until; core.dozing = true; }
+  rouse(news = true) {
+    const core = this.cores[0];
+    if (core.dozing) { core.dozing = false; core.t = this.now; }
+    if (news) core.napUntil = 0;
   }
   // Lets promises of the USB host settle between slices.
   async go(ms) { for (let left = ms * 1000; left > 0; left -= 250) { this.run(Math.min(left, 250)); await null; await null; await null; if (this.bootloader) return; } }
