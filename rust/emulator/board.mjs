@@ -259,6 +259,8 @@ export class Board {
     for (const f of uf2) loadUf2(f, this.flash);
     if (bank) this.flash.set(bank, 0x40000);
     this.chipSize = 22; // log2 of its bytes
+    this.wornOut = false; // the flash takes no more writes
+    this.stall = 0; // ms, see fixDma
     this.nap = 100; // microseconds the main loop may rest for while nothing happens; 0 to run every turn, for measuring
     this.pressed = new Set(); this.button = false; this.audio = []; this.record = true; this.boots = 0; this.problems = []; this.flashLog = [];
     this.onFault = onFault;
@@ -370,7 +372,7 @@ export class Board {
         if (!this.xipOff) this.problem('program while flash is mapped');
         const [offset, from, size] = r;
         if (offset % 256 || size % 256) this.problem(`bad program ${offset.toString(16)}+${size}`);
-        for (let i = 0; i < size; i++) this.flash[offset + i] &= rp.readUint8(from + i);
+        if (!this.wornOut) for (let i = 0; i < size; i++) this.flash[offset + i] &= rp.readUint8(from + i);
         this.flashLog.push(['program', offset, size, this.micros]);
         return (size / 256) * 400;
       }],
@@ -481,6 +483,7 @@ export class Board {
       const cycle = m.cycles; m.step();
       const now = trial.pinValues, left = !(now >> LRCLK & 1);
       if (now & ~was & 1 << BCLK) {
+        if ((now ^ was) & (1 << LRCLK | 1 << DIN)) this.problem('I2S: a wire changes just as the clock rises');
         if (left === !!side) { heard += left ? ' L' : ' R'; side = left ? 0 : 1; if (left) starts.push(cycle); }
         heard += now >> DIN & 1;
       }
@@ -500,6 +503,8 @@ export class Board {
       if (o === 0x434) return control;
       if (o === 0x438) return value;
       const got = read(o), core = rp.core;
+      // Here core 1 has just seen which block to fill. `stall` makes it lose so many ms, once.
+      if (o === 0x0c && this.stall && core === this.cores[1]) { core.t += this.stall * rp.clkSys / 1000; this.stall = 0; }
       // The audio core waits here for the next block. Skip to the next thing that happens.
       if (o === 0x400 && core === this.cores[1] && !(got & 3)) {
         // The compiler may have unrolled the loop, so "here again" means close by, a moment later.
