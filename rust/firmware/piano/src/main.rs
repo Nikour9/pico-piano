@@ -60,8 +60,8 @@ extern "C" fn main() -> ! {
     let sensor = Vl53l0x::new(I2cBus::new(chip.i2c1));
     let mut sensor_script = pin!(sensor.script());
 
-    let serial_number = chip.flash.unique_id();
-    let flash_bytes = chip.flash.size();
+    let serial_number = chip.flash.unique_id;
+    let flash_bytes = chip.flash.size;
     let check_start = time::now_us();
     let bank = piano_bank::open_checked(&chip.flash, flash_bytes, &chip.dma);
     let bank_check_us = time::now_us().wrapping_sub(check_start);

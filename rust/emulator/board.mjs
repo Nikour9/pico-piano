@@ -117,6 +117,7 @@ const CONSOLE = 2, MIDI = 3;
 class UsbHost {
   constructor(board, usb) {
     Object.assign(this, { board, usb, text: '', midi: [], strings: {}, ready: false, resets: 0, listening: true, plugged: true });
+    this.frameAt = 0; this.frame();
     this.forget();
     usb.onUSBEnabled = () => {};
     usb.onResetReceived = () => { this.resets++; this.forget(); this.enumerate(); };
@@ -126,8 +127,18 @@ class UsbHost {
     usb.DPRAMUpdated = (offset, value) => {
       if (offset < 0x80 || offset >= 0x100 || !(value & (ARMED | STALL))) return;
       if (value & 1 << 26) board.problem('double buffering is not emulated');
+      const ep = (offset - 0x80) >> 3, phase = board.micros - this.frameAt;
+      if ((ep === CONSOLE || ep === MIDI) && !(offset & 4) && value & ARMED && phase > 805 && phase < 995)
+        board.problem(`USB: endpoint ${ep} filled ${phase.toFixed(0)} us into the frame (chip fault E15)`);
       board.after(10, () => this.serve((offset - 0x80) >> 3, !!(offset & 4)));
     };
+  }
+  // The PC marks every millisecond. The marks can also interrupt the processor.
+  frame() {
+    const usb = this.usb, read = usb.readUint32.bind(usb), MARK = 1 << 17;
+    usb.readUint32 = (o) => { if (o === 0x48) { usb.intRaw &= ~MARK; usb.checkInterrupts(); } return read(o); };
+    const next = () => { this.frameAt = this.board.micros; usb.sofFrameNumber++; usb.intRaw |= MARK; usb.checkInterrupts(); this.board.after(1000, next); };
+    this.board.after(700, next);
   }
   forget() { this.ready = false; this.jobs = []; this.job = null; this.number = { in: Array(16).fill(0), out: Array(16).fill(0) }; this.queue = { [CONSOLE]: [], [MIDI]: [] }; }
   get memory() { return this.board.rp.usbDPRAMView; }
@@ -161,7 +172,7 @@ class UsbHost {
       this.done(ep, out, at, control & ~(ARMED | FULL));
       if (!expected) { this.board.problem(`USB: packet from endpoint ${ep} lost, wrong number`); return; }
       if (ep === CONSOLE) this.text += Buffer.from(data).toString('latin1');
-      else if (ep === MIDI) { if (data.length % 4 || !data.length) this.board.problem('USB: broken MIDI packet'); for (let i = 0; i + 3 < data.length; i += 4) this.midi.push(data.slice(i, i + 4)); }
+      else if (ep === MIDI) { if (data.length % 4) this.board.problem('USB: broken MIDI packet'); this.midiFull = data.length === 64; for (let i = 0; i + 3 < data.length; i += 4) this.midi.push(data.slice(i, i + 4)); }
       else if (ep === 0) {
         if (job.status) { if (data.length) this.board.problem('USB: answer longer than asked'); this.finish(job.got); return; }
         job.got.push(...data);

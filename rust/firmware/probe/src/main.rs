@@ -85,7 +85,7 @@ struct Log {
 extern "C" fn main() -> ! {
     static EPISODES: TakeOnce<[Option<Episode>; LOG_SIZE]> = TakeOnce::new([None; LOG_SIZE]);
 
-    let mut chip = chip::start();
+    let chip = chip::start();
     for pin in MATRIX_PINS {
         gpio::input_pull_up(pin);
     }
@@ -94,7 +94,7 @@ extern "C" fn main() -> ! {
     gpio::set(LED_PIN, false);
     gpio::drive(LED_PIN);
 
-    let serial_number = chip.flash.unique_id();
+    let serial_number = chip.flash.unique_id;
     let mut out = Printer { usb: Usb::start(chip.usb, serial_number) };
     let mut log = Log { episodes: EPISODES.take(), count: 0, dropped: 0 };
     let mut probe = ContactProbe::new();

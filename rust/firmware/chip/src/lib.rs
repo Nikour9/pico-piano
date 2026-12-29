@@ -43,6 +43,9 @@ pub struct Chip {
 
 /// Brings the chip up: peripherals reset, clocks running. Call first.
 pub fn start() -> Chip {
+    // A debugger's reset can leave the locks between the cores taken.
+    // SAFETY: nothing runs yet that could hold one.
+    unsafe { hal::sio::spinlock_reset() };
     let mut p = pac::Peripherals::take().expect("started twice");
     // A known state, except for what the running clocks and the flash still need.
     p.RESETS.reset().modify(|_, w| {
@@ -119,7 +122,8 @@ pub fn bootloader() -> ! {
     hal::rom_data::reset_to_usb_boot(0, 0)
 }
 
-/// Nothing sensible is left to do, and nobody to tell: the watchdog restarts the board.
+/// Nothing sensible is left to do, and nobody to tell. Once the main loop has started the watchdog, it
+/// restarts the board.
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {

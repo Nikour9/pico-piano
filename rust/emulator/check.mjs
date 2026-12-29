@@ -98,6 +98,10 @@ const parts = {
     const b = await start();
     await b.ask('v0'); await select(b, 'piano'); await b.go(50); midi(b);
     await b.ask('k60', 250); same('key press reaches the PC', midi(b), '90 60 100, 80 60 0');
+    // A full packet needs a shorter one after it, or some drivers hold it back.
+    b.usb.listen(false); await b.ask('x150'); await b.ask('k48 50 52 53 55 57 59 60', 300); b.usb.listen(true); await b.go(10);
+    check('17 messages at once, the last 16 in one packet', b.usb.midi.length === 17 && !b.usb.midiFull, [b.usb.midi.length, b.usb.midiFull]);
+    await b.go(1200); midi(b);
     await b.ask('k84', 60); await b.ask('p', 250);
     same('panic ends the note, then resets', midi(b), '90 84 100, 80 84 0, B0 64 0, B0 123 0, B0 120 0, E0 0 64');
     b.usb.play(0x90, 60, 100); b.usb.play(0x90, 64, 100); await b.go(20);

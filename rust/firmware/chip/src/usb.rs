@@ -111,6 +111,7 @@ impl Usb {
 
     /// Does all the work of the port. Call from the main loop.
     pub fn poll(&mut self) {
+        self.port.frame.watch();
         self.device.poll(&mut [&mut self.port]);
         match self.device.state() {
             UsbDeviceState::Configured => self.port.configured = true,
@@ -204,6 +205,38 @@ impl fmt::Write for ConsoleQueue {
     }
 }
 
+/// Where we are in the PC's one-millisecond frames.
+///
+/// Fault E15 of the chip: behind some hubs, a packet fetched at the very end of a frame can leave the
+/// USB side stuck for good. So nothing new is offered then, as in the Pico SDK.
+struct Frame {
+    number: u16,
+    /// The frame began between these two times.
+    after_us: u32,
+    before_us: u32,
+    looked_us: u32,
+}
+
+impl Frame {
+    fn watch(&mut self) {
+        // SAFETY: a register that only tells the frame number.
+        let number = unsafe { &*pac::USBCTRL_REGS::ptr() }.sof_rd().read().count().bits();
+        let now_us = time::now_us();
+        if number != self.number {
+            self.number = number;
+            self.after_us = self.looked_us;
+            self.before_us = now_us;
+        }
+        self.looked_us = now_us;
+    }
+    /// Too late in this frame to offer a packet. Without frames, as when the PC sleeps, never.
+    fn ending(&mut self) -> bool {
+        self.watch();
+        let now_us = self.looked_us;
+        now_us.wrapping_sub(self.after_us) >= 800 && now_us.wrapping_sub(self.before_us) <= 998
+    }
+}
+
 /// The endpoints and their buffers.
 struct Port {
     _notify: Endpoint<'static, UsbBus, In>, // required, never used
@@ -219,6 +252,8 @@ struct Port {
     console_waiting: ConsoleQueue,
     /// The last packet was full, so the PC may still expect more.
     unfinished: bool,
+    midi_unfinished: bool,
+    frame: Frame,
     midi_waiting: [Packet; Self::MIDI_QUEUE],
     midi_count: usize,
     midi_read: [u8; PACKET_BYTES],
@@ -258,6 +293,8 @@ impl Port {
                 overwrite: true,
             },
             unfinished: false,
+            midi_unfinished: false,
+            frame: Frame { number: 0, after_us: 0, before_us: 0, looked_us: 0 },
             midi_waiting: [[0; 4]; Self::MIDI_QUEUE],
             midi_count: 0,
             midi_read: [0; PACKET_BYTES],
@@ -268,12 +305,13 @@ impl Port {
 
     // Writing fails while the previous packet has not been fetched. Then the next poll tries again.
     fn send_console(&mut self) {
-        if !self.configured {
+        let nothing = self.console_waiting.count == 0 && !self.unfinished;
+        if !self.configured || nothing || self.frame.ending() {
             return;
         }
         let text = self.console_waiting.front();
         if text.is_empty() {
-            if self.unfinished && self.console_in.write(&[]).is_ok() {
+            if self.console_in.write(&[]).is_ok() {
                 self.unfinished = false;
             }
         } else if let Ok(sent) = self.console_in.write(text) {
@@ -294,10 +332,12 @@ impl Port {
 
     fn send_midi(&mut self) {
         let count = self.midi_count.min(PACKET_BYTES / 4);
-        if !self.configured || count == 0 {
+        let nothing = count == 0 && !self.midi_unfinished;
+        if !self.configured || nothing || self.frame.ending() {
             return;
         }
         if self.midi_in.write(self.midi_waiting[..count].as_flattened()).is_ok() {
+            self.midi_unfinished = count == PACKET_BYTES / 4;
             self.midi_waiting.copy_within(count..self.midi_count, 0);
             self.midi_count -= count;
         }
@@ -341,6 +381,7 @@ impl UsbClass<UsbBus> for Port {
         self.open = false;
         self.console_waiting.clear();
         self.unfinished = false;
+        self.midi_unfinished = false;
         self.midi_count = 0;
         self.midi_read_at = 0;
         self.midi_read_end = 0;

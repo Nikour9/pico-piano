@@ -16,26 +16,27 @@ pub const PAGE_BYTES: usize = 256;
 /// In RAM, unlike the original.
 static FAST_READING: Boot2 = Boot2(rp2040_boot2::BOOT_LOADER_W25Q080);
 
-pub struct Flash(());
+pub struct Flash {
+    /// The chip's size in bytes, or 0 if it gave no sensible answer.
+    pub size: u32,
+    /// Different for every board.
+    pub unique_id: [u8; 8],
+}
 
 impl Flash {
+    /// Asks the chip who it is. For that nobody may read it, so this belongs to the start.
     pub(crate) fn new() -> Self {
-        Self(())
-    }
-
-    /// The chip's size, or 0 if it gives no sensible answer.
-    pub fn size(&mut self) -> u32 {
+        let mut flash = Self { size: 0, unique_id: [0; 8] };
         let mut data = [0x9F, 0, 0, 0]; // JEDEC ID; the last byte is log2 of the size
-        self.command(&mut data);
-        if (16..=24).contains(&data[3]) { 1 << data[3] } else { 0 }
-    }
-
-    /// Different for every board.
-    pub fn unique_id(&mut self) -> [u8; 8] {
+        flash.command(&mut data);
+        if (16..=24).contains(&data[3]) {
+            flash.size = 1 << data[3];
+        }
         let mut data = [0; 13]; // the command, four bytes of pause, the answer
         data[0] = 0x4B;
-        self.command(&mut data);
-        core::array::from_fn(|i| data[5 + i])
+        flash.command(&mut data);
+        flash.unique_id = core::array::from_fn(|i| data[5 + i]);
+        flash
     }
 
     /// Words from the part that is never written while running.

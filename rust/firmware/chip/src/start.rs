@@ -26,7 +26,7 @@ union Vector {
     empty: usize,
 }
 
-/// Interrupts nobody asked for, and faults. Doing nothing lets the watchdog restart the board.
+/// Interrupts nobody asked for, and faults. Doing nothing lets the watchdog, once started, restart the board.
 unsafe extern "C" fn stop() {
     loop {
         cortex_m::asm::nop();
