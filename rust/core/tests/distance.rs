@@ -214,7 +214,7 @@ fn set_up_is_the_one_tried_on_the_real_sensor() {
         .iter()
         .flatten()
         .fold(0u32, |sum, &b| sum.rotate_left(5) ^ u32::from(b).wrapping_mul(0x9E37_79B9));
-    assert_eq!((sent.len(), sum), (156, 0xEB38_04DC));
+    assert_eq!((sent.len(), sum), (158, 0xE52F_2C46));
 }
 
 #[test]

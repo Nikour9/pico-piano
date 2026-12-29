@@ -191,6 +191,25 @@ fn bad_banks_are_refused() {
 
 /// Zones that point outside the bank fall silent. They cannot make the synth read other memory.
 #[test]
+fn a_note_that_ends_at_once_is_still_struck() {
+    let mut r = rig();
+    r.on(60);
+    r.off(60);
+    r.blocks(20);
+    assert!(r.peak() > 1000);
+}
+
+#[test]
+fn an_unplayable_note_takes_no_voice() {
+    let mut r = rig();
+    (0..VOICE_COUNT as u8).for_each(|i| r.on(40 + i));
+    r.blocks(5);
+    r.on(127); // far above the highest recording
+    r.blocks(5);
+    assert_eq!(r.synth.active_voices(), VOICE_COUNT);
+}
+
+#[test]
 fn a_bank_with_wrong_zones_is_silent() {
     for (at, bad) in [(5, u32::MAX), (5, 60_000), (6, 200_000)] {
         let mut words = fake_bank(0);

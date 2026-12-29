@@ -229,6 +229,8 @@ struct Voice {
     stage: Stage,
     note: u8,
     holders: u8,
+    /// Only the PC held it last.
+    from_pc: bool,
 }
 
 const IDLE: Voice = Voice {
@@ -250,6 +252,7 @@ const IDLE: Voice = Voice {
     stage: Stage::Idle,
     note: 0,
     holders: 0,
+    from_pc: false,
 };
 
 impl Voice {
@@ -483,6 +486,17 @@ impl<'a> Synth<'a> {
     fn start_voice(&mut self, note: u8, source: u8, patch: &'static Patch) {
         // A stolen organ voice carries its phase and level into the new note, which keeps the waveform
         // continuous. Any other stolen voice is cut and its last value faded out.
+        let (zone, step) = if patch.table.is_some() {
+            (None, NOTE_STEP[usize::from(note)] >> patch.cycles_log2)
+        } else {
+            let Some(zone) = self.piano_bank.as_ref().and_then(|bank| bank.zone_for(note)) else { return };
+            let root = NOTE_STEP[usize::from(zone.root_note & 0x7F)];
+            let step = ratio_q16(NOTE_STEP[usize::from(note)], root) / u32::from(zone.rate_divider.max(1));
+            if step > MAX_SAMPLE_STEP {
+                return; // too far above the recording
+            }
+            (Some(zone), step)
+        };
         let steady = self.bend_target.steady && source != FROM_USB;
         // Slide, phase and vibrato of the note this one grows out of.
         let from = if patch.lead { self.glide_source(patch, source) } else { None }
@@ -497,19 +511,7 @@ impl<'a> Synth<'a> {
             }
             *v = IDLE;
         }
-        if patch.table.is_some() {
-            v.step = NOTE_STEP[usize::from(note)] >> patch.cycles_log2;
-        } else {
-            let Some(zone) = self.piano_bank.as_ref().and_then(|bank| bank.zone_for(note)) else { return };
-            let root = NOTE_STEP[usize::from(zone.root_note & 0x7F)];
-            let step = ratio_q16(NOTE_STEP[usize::from(note)], root) / u32::from(zone.rate_divider.max(1));
-            if step > MAX_SAMPLE_STEP {
-                return;
-            }
-            v.zone = Some(zone);
-            v.step = step;
-        }
-        v.patch = patch;
+        (v.patch, v.zone, v.step) = (patch, zone, step);
         v.age = self.next_age;
         self.next_age = self.next_age.wrapping_add(1);
         v.started = self.block;
@@ -551,6 +553,9 @@ impl<'a> Synth<'a> {
     /// last chord, is left to fade.
     fn release_voice(&mut self, index: usize) {
         let v = &mut self.voices[index];
+        if v.zone.is_some() && v.stage == Stage::Attack {
+            v.level = ONE; // let go before its first block, but struck all the same
+        }
         v.stage = Stage::Release;
         if v.patch.lead {
             let (patch, started) = (v.patch, v.started);
@@ -770,6 +775,9 @@ fn render_voice(v: &mut Voice, bus: &mut Bus, hand: &Hand, bank: Option<&SampleB
         v.glide_2 += (v.glide_1 - v.glide_2) / 23;
     }
     if v.patch.hand {
+        if v.holders != 0 {
+            v.from_pc = v.holders == FROM_USB;
+        }
         if v.follows_hand() {
             v.bend = hand.bend;
             v.vibrato = (v.vibrato + if hand.steady { -1 } else { 1 }).clamp(0, FULL_VIBRATO);
@@ -780,7 +788,7 @@ fn render_voice(v: &mut Voice, bus: &mut Bus, hand: &Hand, bank: Option<&SampleB
             + v.glide_2
             + if v.patch.lead {
                 hand.lead_sway * v.vibrato / FULL_VIBRATO
-            } else if v.holders == FROM_USB {
+            } else if v.from_pc {
                 0
             } else {
                 hand.sway

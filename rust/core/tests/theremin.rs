@@ -422,6 +422,26 @@ fn hand_works_the_pedal() {
     assert!(!pedal.update(&h.tracker));
 }
 
+#[test]
+fn notes_of_the_pc_never_sway_with_the_hand() {
+    let mut v = voice();
+    v.send(SynthEvent::NoteOn { note: 69, source: FROM_USB });
+    run(&mut v, 0.0, 255, 400);
+    v.audio.clear();
+    run(&mut v, 0.0, 255, 100);
+    let held = level(&v, 69.0) / f64::from(v.peak());
+    v.send(SynthEvent::NoteOff { note: 69, source: FROM_USB });
+    let mut still = voice();
+    still.send(SynthEvent::NoteOn { note: 69, source: FROM_USB });
+    run(&mut still, 0.0, 0, 500);
+    still.send(SynthEvent::NoteOff { note: 69, source: FROM_USB });
+    v.audio.clear();
+    still.audio.clear();
+    run(&mut v, 0.0, 255, 200);
+    run(&mut still, 0.0, 0, 200);
+    assert!(held > 0.5 && v.audio == still.audio); // also while it fades
+}
+
 /// Played again while it still fades where the hand had bent it, a note starts at its own pitch at once.
 /// Notes from the PC follow only its own pitch bend.
 #[test]
