@@ -73,9 +73,12 @@ class FlashChip extends BasePeripheral {
 class Sensor {
   constructor(board) {
     this.board = board; this.regs = Array.from({ length: 8 }, () => new Uint8Array(256));
-    this.page = 0; this.plugged = true; this.jammed = false; this.quiet = false;
+    this.page = 0; this.power = true; this.jammed = false; this.quiet = false;
     this.mm = 8190; this.status = 6; this.signal = 40; this.measuring = false; this.next = 0; this.pointer = 0; this.first = true;
   }
+  // Pulling the plug also cuts its power, so it forgets everything.
+  get plugged() { return this.power; }
+  set plugged(on) { this.power = on; this.page = 0; this.measuring = false; for (const page of this.regs) page.fill(0); }
   set hand(mm) { if (mm > 0) { this.mm = mm; this.status = 11; } else { this.mm = 8190; this.status = 6; } }
   put(reg, v) {
     if (reg === 0xff) { this.page = v & 7; return; }

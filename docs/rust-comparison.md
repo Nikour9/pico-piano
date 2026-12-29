@@ -11,10 +11,10 @@ board.**
 
 | Compared | Result |
 |---|---|
-| Synth, 3.2 hours of random music with all sounds, hand and pedal | Every sample identical |
+| Synth, 5.9 hours of random music with all sounds, hand and pedal | Every sample identical |
 | What each finished firmware sends to the amplifier, from power-on, all four sounds | Every sample identical |
-| Hand tracking, keys, button and MIDI, 29 million steps | Identical |
-| Saved settings, 87,000 simulated power cuts | Every byte identical |
+| Hand tracking, keys, button and MIDI, 53 million steps | Identical |
+| Saved settings, 160,000 simulated power cuts | Every byte identical |
 | Traffic to the distance sensor, faults included | Every byte identical |
 | USB description, console commands and replies | Identical |
 
@@ -61,6 +61,10 @@ It costs nothing audible, as the deadline is 100% and the heaviest case is level
 - The key-matrix probe shows the piano's USB name, and a MIDI port that stays silent.
 - `render` on a PC now matches the board exactly. The C++ tool was off by one step in three entries of the sine table,
   because PCs round differently.
+
+## A weakness both share
+If a data wire to the distance sensor drops out for a moment during its set-up, while the sensor keeps its power, both versions
+can fail to find it again until the power is cut. Unplugging the whole sensor is fine. Everything else keeps playing.
 
 ## Still to be checked on the real board
 The emulator cannot judge exact timing, the clocks and voltage, the wiring, or Windows' own USB driver. After flashing the
