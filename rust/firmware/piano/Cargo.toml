@@ -1,0 +1,18 @@
+[package]
+name = "piano"
+description = "The instrument"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "piano"
+test = false
+bench = false
+
+[dependencies]
+chip = { path = "../chip" }
+pico-piano-core = { path = "../../core" }
+pio = "0.3"

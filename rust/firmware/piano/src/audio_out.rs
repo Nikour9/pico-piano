@@ -1,0 +1,341 @@
+//! Core 1: renders the synth and feeds the I2S amplifier.
+use core::{
+    mem::MaybeUninit,
+    sync::atomic::{
+        AtomicBool, AtomicU32,
+        Ordering::{Acquire, Relaxed, Release},
+    },
+};
+
+use chip::{
+    CPU_HZ, TakeOnce,
+    cortex_m::{Peripherals, asm, peripheral::SYST, peripheral::syst::SystClkSource},
+    gpio,
+    hal::multicore::{Multicore, Stack},
+    pac, time,
+};
+use pico_piano_core::{
+    board::{BCLK_PIN, DATA_PIN},
+    sample_bank::SampleBank,
+    space::Space,
+    spsc_queue::{Consumer, Producer, SpscQueue},
+    synth::{BLOCK_FRAMES, SAMPLE_RATE, Synth, SynthEvent},
+    theremin::Bend,
+};
+
+pub const CYCLES_PER_BLOCK: u32 = CPU_HZ / SAMPLE_RATE * BLOCK_FRAMES as u32;
+const QUEUE: usize = 128;
+
+/// What core 1 tells about itself. Only core 1 writes these, apart from `reset_peaks`.
+pub struct Stats {
+    pub blocks: AtomicU32, // heartbeat, 750 per second
+    pub missed: AtomicU32, // blocks not ready in time
+    pub last_cycles: AtomicU32,
+    pub max_cycles: AtomicU32,
+    pub max_wait_us: AtomicU32, // key event to start of rendering
+    pub peak: AtomicU32,
+    pub voices: AtomicU32,
+    pub reset_peaks: AtomicBool,
+}
+
+pub static STATS: Stats = Stats {
+    blocks: AtomicU32::new(0),
+    missed: AtomicU32::new(0),
+    last_cycles: AtomicU32::new(0),
+    max_cycles: AtomicU32::new(0),
+    max_wait_us: AtomicU32::new(0),
+    peak: AtomicU32::new(0),
+    voices: AtomicU32::new(0),
+    reset_peaks: AtomicBool::new(false),
+};
+
+/// An event, and when its key moved. Zero: not worth measuring.
+#[derive(Clone, Copy)]
+struct Timed {
+    time_us: u32,
+    event: SynthEvent,
+}
+
+static EVENTS: SpscQueue<Timed, QUEUE> = SpscQueue::new();
+static LOST_EVENT: AtomicBool = AtomicBool::new(false);
+static BEND: AtomicU32 = AtomicU32::new(0);
+/// Events carried out, up to and including the last block.
+static FINISHED: AtomicU32 = AtomicU32::new(0);
+static READS_SAMPLES: AtomicBool = AtomicBool::new(false);
+static FREEZE: AtomicBool = AtomicBool::new(false);
+
+/// What the second core is started with.
+pub struct Parts {
+    pub dma: pac::DMA,
+    pub pio: pac::PIO0,
+    pub ppb: pac::PPB,
+    pub psm: pac::PSM,
+    pub sio: chip::hal::Sio,
+}
+
+/// Core 0's end.
+pub struct Audio {
+    events: Producer<'static, Timed, QUEUE>,
+    sent: u32,
+}
+
+impl Audio {
+    pub fn start(parts: Parts, piano: Option<SampleBank>) -> Self {
+        static SPACE: TakeOnce<Space> = TakeOnce::new(Space::new());
+        static SYNTH: TakeOnce<MaybeUninit<Synth>> = TakeOnce::new(MaybeUninit::uninit());
+        static STACK: Stack<1024> = Stack::new();
+
+        let synth = SYNTH.take().write(Synth::new(SPACE.take()));
+        if let Some(bank) = piano {
+            synth.set_piano(bank);
+        }
+        let (producer, consumer) = EVENTS.split();
+        let Parts { dma, pio, mut ppb, mut psm, mut sio } = parts;
+        let core1 = Core1 { synth, events: consumer, taken: 0 };
+        Multicore::new(&mut psm, &mut ppb, &mut sio.fifo).cores()[1]
+            .spawn(STACK.take().expect("one audio core"), move || core1.run(&dma, &pio))
+            .expect("the second core answers");
+        Self { events: producer, sent: 0 }
+    }
+
+    pub fn send(&mut self, event: SynthEvent) {
+        self.send_timed(event, 0);
+    }
+
+    /// Queues an event for the synth. If the queue is ever full, all notes are released instead,
+    /// because a lost note-off would drone forever.
+    pub fn send_timed(&mut self, event: SynthEvent, time_us: u32) {
+        if self.events.push(Timed { time_us, event }) {
+            self.sent = self.sent.wrapping_add(1);
+        } else {
+            LOST_EVENT.store(true, Release);
+        }
+    }
+
+    /// True if core 1 has carried out every event sent so far and is playing no recording. It
+    /// then leaves the flash alone until the next `send`, so core 0 may write to it.
+    pub fn flash_is_free(&self) -> bool {
+        FINISHED.load(Acquire) == self.sent && !READS_SAMPLES.load(Relaxed)
+    }
+
+    /// The theremin notes follow the newest bend. Set it before starting a note.
+    pub fn set_bend(&mut self, bend: Bend) {
+        BEND.store(bend.pack(), Relaxed);
+    }
+
+    /// Hangs core 1 for good, to test that the watchdog notices.
+    pub fn freeze_for_test(&mut self) {
+        FREEZE.store(true, Relaxed);
+    }
+}
+
+fn raise(peak: &AtomicU32, value: u32) {
+    if value > peak.load(Relaxed) {
+        peak.store(value, Relaxed);
+    }
+}
+
+struct Core1 {
+    synth: &'static mut Synth<'static>,
+    events: Consumer<'static, Timed, QUEUE>,
+    taken: u32,
+}
+
+impl Core1 {
+    fn run(mut self, dma: &pac::DMA, pio: &pac::PIO0) -> ! {
+        // SAFETY: each core has its own; this one is core 1's, and nothing else here uses it.
+        let mut counter = unsafe { Peripherals::steal() }.SYST;
+        counter.set_clock_source(SystClkSource::Core);
+        counter.set_reload(0x00FF_FFFF);
+        counter.clear_current();
+        counter.enable_counter(); // free-running, no interrupt
+
+        let mut output = Output::start(dma, pio);
+        loop {
+            let block = output.wait();
+            self.render(output.block(block));
+            output.check_in_time(block);
+        }
+    }
+
+    fn render(&mut self, block: &mut [u32; BLOCK_FRAMES]) {
+        while FREEZE.load(Relaxed) {
+            asm::nop();
+        }
+        let begin = SYST::get_current();
+        if STATS.reset_peaks.load(Relaxed) {
+            for peak in [&STATS.max_cycles, &STATS.max_wait_us, &STATS.peak] {
+                peak.store(0, Relaxed);
+            }
+            STATS.reset_peaks.store(false, Relaxed);
+        }
+
+        while let Some(Timed { time_us, event }) = self.events.pop() {
+            if time_us != 0 {
+                raise(&STATS.max_wait_us, time::now_us().wrapping_sub(time_us));
+            }
+            self.synth.handle(event);
+            self.taken = self.taken.wrapping_add(1);
+        }
+        if LOST_EVENT.load(Acquire) {
+            LOST_EVENT.store(false, Release);
+            self.synth.handle(SynthEvent::AllOff);
+        }
+        self.synth.set_bend(Bend::unpack(BEND.load(Relaxed)));
+
+        let mut samples = [0i16; BLOCK_FRAMES];
+        self.synth.render(&mut samples);
+        let mut peak = 0;
+        for (out, sample) in block.iter_mut().zip(samples) {
+            let bits = u32::from(sample as u16);
+            *out = bits << 16 | bits; // same signal left and right
+            peak = peak.max(sample.unsigned_abs());
+        }
+
+        let cycles = begin.wrapping_sub(SYST::get_current()) & 0x00FF_FFFF; // it counts down
+        STATS.last_cycles.store(cycles, Relaxed);
+        raise(&STATS.max_cycles, cycles);
+        raise(&STATS.peak, peak.into());
+        STATS.voices.store(self.synth.active_voices() as u32, Relaxed);
+        READS_SAMPLES.store(self.synth.reads_samples(), Relaxed);
+        FINISHED.store(self.taken, Release); // last: vouches for the line above
+        STATS.blocks.store(STATS.blocks.load(Relaxed).wrapping_add(1), Relaxed);
+    }
+}
+
+/// Aligned to its size, as the hardware needs to loop over it.
+#[repr(C, align(256))]
+struct Block([u32; BLOCK_FRAMES]);
+const RING_BITS: u8 = 8;
+const _: () = assert!(size_of::<Block>() == 1 << RING_BITS);
+
+/// Two blocks. Each DMA channel loops over its own block and then starts the other, so the
+/// hardware plays forever without any interrupt.
+struct Output<'a> {
+    blocks: &'static mut [Block; 2],
+    dma: &'a pac::DMA,
+}
+
+const BOTH: u32 = 0b11;
+
+impl<'a> Output<'a> {
+    fn start(dma: &'a pac::DMA, pio: &pac::PIO0) -> Self {
+        static BLOCKS: TakeOnce<[Block; 2]> = TakeOnce::new([const { Block([0; BLOCK_FRAMES]) }; 2]);
+        const DREQ_PIO0_TX0: u8 = 0;
+
+        let blocks = BLOCKS.take();
+        load_i2s(pio);
+        for (i, block) in blocks.iter().enumerate() {
+            let channel = dma.ch(i);
+            // SAFETY: the channel only reads inside `block`, which lasts forever, and writes to
+            // the transmitter's queue.
+            unsafe {
+                channel.ch_read_addr().write(|w| w.bits(block.0.as_ptr() as u32));
+                channel.ch_write_addr().write(|w| w.bits(pio.txf(0).as_ptr() as u32));
+                channel.ch_trans_count().write(|w| w.bits(BLOCK_FRAMES as u32));
+                channel.ch_al1_ctrl().write_with_zero(|w| {
+                    // The fields of `ch_ctrl_trig`, which has the same layout but starts at once.
+                    const EN: u32 = 1;
+                    const HIGH_PRIORITY: u32 = 1 << 1;
+                    const WORDS: u32 = 2 << 2;
+                    const INCR_READ: u32 = 1 << 4;
+                    const RING: u32 = (RING_BITS as u32) << 6;
+                    let chain_to = (1 - i as u32) << 11;
+                    w.bits(EN | HIGH_PRIORITY | WORDS | INCR_READ | RING | chain_to | u32::from(DREQ_PIO0_TX0) << 15)
+                });
+            }
+        }
+        // SAFETY: old flags off, first channel on, then the transmitter.
+        unsafe {
+            dma.intr().write(|w| w.bits(BOTH));
+            dma.multi_chan_trigger().write(|w| w.bits(1));
+            pio.ctrl().modify(|_, w| w.sm_enable().bits(1));
+        }
+        Self { blocks, dma }
+    }
+
+    /// Waits until a block has been played, and says which one to fill.
+    fn wait(&mut self) -> usize {
+        let done = loop {
+            let done = self.dma.intr().read().bits() & BOTH;
+            if done != 0 {
+                break done;
+            }
+        };
+        // SAFETY: clears just these flags.
+        self.dma.intr().write(|w| unsafe { w.bits(done) });
+        // Ask the hardware which block is playing rather than counting, so a late block can
+        // never leave the two sides out of step.
+        usize::from(self.dma.ch(0).ch_ctrl_trig().read().busy().bit())
+    }
+
+    fn block(&mut self, index: usize) -> &mut [u32; BLOCK_FRAMES] {
+        &mut self.blocks[index].0
+    }
+
+    /// Call when `block` is filled.
+    fn check_in_time(&mut self, block: usize) {
+        // The hardware reads it next: everything must have been written.
+        core::hint::black_box(&mut self.blocks[block]);
+        // If the other block has finished meanwhile, this one was needed before it was ready.
+        if self.dma.intr().read().bits() & 1 << (1 - block) != 0 {
+            STATS.missed.store(STATS.missed.load(Relaxed) + 1, Relaxed);
+        }
+    }
+}
+
+const CYCLES_PER_BIT: u32 = 5;
+
+/// Loads the I2S transmitter, 16 bits per channel, into the first state machine.
+fn load_i2s(pio: &pac::PIO0) {
+    // Side-set bit 0 is BCLK (GP26), bit 1 is LRCLK (GP27). Data changes while BCLK is low and
+    // the amplifier samples it on the rising edge.
+    let program = pio::pio_asm!(
+        ".side_set 2",
+        ".origin 0",
+        "left_loop:",
+        "    out pins, 1             side 0b00 [2]",
+        "    jmp x-- left_loop       side 0b01 [1]",
+        "    out pins, 1             side 0b10 [2]", // LRCLK changes one bit early, as I2S requires
+        "    set x, 14               side 0b11 [1]",
+        "right_loop:",
+        "    out pins, 1             side 0b10 [2]",
+        "    jmp x-- right_loop      side 0b11 [1]",
+        "    out pins, 1             side 0b00 [2]",
+        "public entry:",
+        "    set x, 14               side 0b01 [1]",
+    );
+    const PIO_HZ: u32 = SAMPLE_RATE * 32 * CYCLES_PER_BIT;
+    const { assert!(CPU_HZ.is_multiple_of(PIO_HZ)) }; // whole divider: no clock jitter
+    // Instructions that are run once, by hand: set this pin low, and make it an output.
+    const SET_PIN_LOW: u32 = 0xE000;
+    const SET_PIN_OUTPUT: u32 = 0xE081;
+    const JUMP: u32 = 0x0000;
+
+    let machine = pio.sm(0);
+    // SAFETY: values within their fields. The state machine is off until all is in place.
+    unsafe {
+        for (i, &instruction) in program.program.code.iter().enumerate() {
+            pio.instr_mem(i).write(|w| w.bits(instruction.into()));
+        }
+        for pin in [BCLK_PIN, BCLK_PIN + 1, DATA_PIN] {
+            machine.sm_pinctrl().write(|w| w.set_base().bits(pin).set_count().bits(1));
+            machine.sm_instr().write(|w| w.bits(SET_PIN_LOW));
+            machine.sm_instr().write(|w| w.bits(SET_PIN_OUTPUT));
+            gpio::set_function(pin, gpio::Function::Pio0);
+        }
+        machine.sm_clkdiv().write(|w| w.int().bits((CPU_HZ / PIO_HZ) as u16));
+        machine.sm_execctrl().write(|w| {
+            w.wrap_top().bits(program.program.wrap.source).wrap_bottom().bits(program.program.wrap.target)
+        });
+        machine.sm_shiftctrl().write(|w| {
+            // Highest bit first, a new word after 32 bits, both queues joined for output.
+            w.out_shiftdir().clear_bit().autopull().set_bit().pull_thresh().bits(0).fjoin_tx().set_bit()
+        });
+        machine.sm_pinctrl().write(|w| {
+            w.out_base().bits(DATA_PIN).out_count().bits(1).sideset_base().bits(BCLK_PIN).sideset_count().bits(2)
+        });
+        pio.ctrl().modify(|_, w| w.sm_restart().bits(1).clkdiv_restart().bits(1));
+        machine.sm_instr().write(|w| w.bits(JUMP | program.public_defines.entry as u32));
+    }
+}

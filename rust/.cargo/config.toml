@@ -1,0 +1,5 @@
+[alias]
+firmware = "build --release --target thumbv6m-none-eabi -p piano -p probe"
+
+[target.thumbv6m-none-eabi]
+rustflags = ["-C", "link-arg=-Tchip.x"]

@@ -1,0 +1,17 @@
+[package]
+name = "probe"
+description = "Finds out how the keybed is wired"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "probe"
+test = false
+bench = false
+
+[dependencies]
+chip = { path = "../chip" }
+pico-piano-core = { path = "../../core" }

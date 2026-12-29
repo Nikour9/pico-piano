@@ -1,0 +1,19 @@
+[package]
+name = "chip"
+description = "What both firmwares need from the RP2040: start-up, clocks, flash, USB, watchdog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+cortex-m = "0.7"
+critical-section = "1.2"
+rp2040-boot2 = "0.3"
+rp2040-hal = { version = "0.12", features = ["critical-section-impl"] }
+usb-device = "0.3"

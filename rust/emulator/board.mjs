@@ -202,11 +202,16 @@ export class Board {
     // Two cores, each with its own interrupt controller, divider and mailbox.
     const second = new CortexM0Core(rp);
     this.cores = [rp.core, second];
+    this.lowestStack = [Infinity, Infinity];
     this.ppbs = [rp.ppb, null];
     rp.core = second; this.ppbs[1] = new RPPPB(rp, 'PPB1'); rp.core = this.cores[0];
     for (const [n, ppb] of this.ppbs.entries()) {
       const read = ppb.readUint32.bind(ppb), core = this.cores[n];
-      ppb.readUint32 = (o) => (o === 0x18 ? -core.t & 0xffffff : read(o));
+      // The memory protection unit only remembers its settings here; `lowestStack` says how deep each stack went.
+      const guard = new Map([[0xd90, 0x800], [0xd94, 0], [0xd98, 0], [0xd9c, 0], [0xda0, 0]]);
+      const write = ppb.writeUint32.bind(ppb);
+      ppb.readUint32 = (o) => (o === 0x18 ? -core.t & 0xffffff : guard.has(o) ? guard.get(o) : read(o));
+      ppb.writeUint32 = (o, v) => { if (guard.has(o)) guard.set(o, v >>> 0); else write(o, v); };
     }
     const mail = [[], []];
     const share = rp.sio, own = [0, 1].map(() => new RPSIO({ core: { cycles: 0 }, gpio: [] }));
@@ -357,6 +362,8 @@ export class Board {
         const pc = core.PC;
         if (this.trace) this.trace(core === b ? 1 : 0, pc, core);
         core.t += core.executeInstruction();
+        const me = core === b ? 1 : 0, sp = core.registers[13] >>> 0;
+        if (sp < this.lowestStack[me] && sp >= 0x20000000) this.lowestStack[me] = sp;
         if (core.IPSR === 3 && !this.faulted) { this.faulted = true; this.problem(`hard fault on core ${core === b ? 1 : 0} from ${pc.toString(16)}`); this.onFault?.(); }
       }
       if (this.rp.clkSys !== this.lastClock) this.lastClock = this.rp.clkSys;

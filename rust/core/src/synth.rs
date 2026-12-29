@@ -34,6 +34,11 @@ impl Sound {
     pub fn from_number(number: u8) -> Option<Self> {
         Self::ALL.get(usize::from(number)).copied()
     }
+
+    /// Played by a hand over the distance sensor, together with the keys.
+    pub fn follows_hand(self) -> bool {
+        matches!(self, Self::Theremin | Self::Prisoner)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

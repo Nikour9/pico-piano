@@ -1,0 +1,334 @@
+//! What the instrument does with keys, button, hand and MIDI.
+use chip::{gpio, time, usb::Usb, watchdog::Watchdog};
+use pico_piano_core::{
+    board::{BUTTON_PIN, KEY_COUNT, LOWEST_NOTE},
+    debounce::{Button, ButtonEvent},
+    hand_pedal::HandPedal,
+    hand_tracker::HandTracker,
+    midi_out::MidiOut,
+    settings::Settings,
+    synth::{DEFAULT_VOLUME, FROM_KEYS, FROM_USB, Sound, SynthEvent},
+    theremin::{NoteSet, Theremin},
+    vl53l0x::{DistanceReading, Vl53l0x},
+};
+
+use crate::{
+    audio_out::Audio,
+    hand_sensor::I2cBus,
+    key_scanner::{KeyEvent, KeyScanner},
+    saved_settings::SavedSettings,
+};
+
+/// Never silent at power-on, or the instrument would seem broken.
+const QUIETEST_START: u8 = 10;
+
+/// What was found while starting, for the console.
+pub struct StartReport {
+    pub reset_reason: &'static str,
+    pub flash_bytes: u32,
+    pub bank_check_us: u32,
+    pub has_piano: bool,
+}
+
+pub struct Piano<'a> {
+    pub audio: Audio,
+    pub usb: Usb,
+    pub keys: KeyScanner,
+    pub settings: SavedSettings,
+    pub sensor: &'a Vl53l0x<I2cBus>,
+    pub watchdog: Watchdog,
+    pub report: StartReport,
+    pub max_loop_us: u32,
+    pub key_presses: u32,
+    pub volume: u8,
+    pub sound: Sound,
+    pub hand: HandTracker,
+    /// Console test: a hand at this distance, until then.
+    pub pretend_hand: Option<(u16, u64)>,
+    /// Console: this many more distance readings to print.
+    pub show_readings: i32,
+    pub pedal_down: bool,
+
+    chosen: Settings, // set on the instrument itself, and remembered
+    midi: MidiOut,
+    button: Button,
+    hand_pedal: HandPedal,
+    pedal_by_hand: bool,
+    pedal_by_usb: bool, // or by the console
+    theremin: Theremin,
+    theremin_notes: NoteSet, // sounding now
+    theremin_changed: bool,  // a key moved: answer at once
+    theremin_us: u32,
+}
+
+impl<'a> Piano<'a> {
+    pub fn new(
+        audio: Audio,
+        usb: Usb,
+        keys: KeyScanner,
+        settings: SavedSettings,
+        sensor: &'a Vl53l0x<I2cBus>,
+        watchdog: Watchdog,
+        report: StartReport,
+    ) -> Self {
+        let chosen = settings.stored();
+        let mut piano = Self {
+            audio,
+            usb,
+            keys,
+            settings,
+            sensor,
+            watchdog,
+            report,
+            max_loop_us: 0,
+            key_presses: 0,
+            volume: DEFAULT_VOLUME,
+            sound: Sound::Organ,
+            hand: HandTracker::default(),
+            pretend_hand: None,
+            show_readings: 0,
+            pedal_down: false,
+            chosen,
+            midi: MidiOut::new(),
+            button: Button::default(),
+            hand_pedal: HandPedal::default(),
+            pedal_by_hand: false,
+            pedal_by_usb: false,
+            theremin: Theremin::new(),
+            theremin_notes: NoteSet::EMPTY,
+            theremin_changed: false,
+            theremin_us: 0,
+        };
+        piano.set_volume(chosen.volume.max(QUIETEST_START).into());
+        piano.select_sound(chosen.sound);
+        piano
+    }
+
+    /// `time_us`: when the key moved, or 0.
+    pub fn note(&mut self, note: u8, down: bool, source: u8, time_us: u32) {
+        let event = if down { SynthEvent::NoteOn { note, source } } else { SynthEvent::NoteOff { note, source } };
+        self.audio.send_timed(event, time_us);
+    }
+
+    // ---- Keys and button ---------------------------------------------------
+
+    pub fn poll_keys(&mut self, now_us: u32) {
+        while let Some(event) = self.keys.pop() {
+            self.on_key(event);
+        }
+        match self.button.update(gpio::is_low(BUTTON_PIN), now_us) {
+            Some(ButtonEvent::Tap) => {
+                self.next_sound();
+                self.remember_sound();
+            }
+            Some(ButtonEvent::Hold) => self.panic(),
+            None => {}
+        }
+    }
+
+    fn on_key(&mut self, event: KeyEvent) {
+        if event.down && self.button.pressed() {
+            self.button.use_as_shift();
+            self.shift_key(event.note);
+            return;
+        }
+        // Releases always pass, so a note held before GP13 still ends. Releasing a key that only
+        // changed a setting does nothing.
+        self.play_key(event.note, event.down, event.time_us);
+        self.key_presses += u32::from(event.down);
+    }
+
+    /// Keys pressed while GP13 is held change settings instead of playing.
+    fn shift_key(&mut self, note: u8) {
+        const TOP_KEY: u8 = LOWEST_NOTE + KEY_COUNT as u8 - 1;
+        const NEXT_KEY: u8 = TOP_KEY - 1;
+        const STEP: i32 = 5;
+        let volume = i32::from(self.volume);
+        match note {
+            TOP_KEY => self.set_volume(volume + STEP),
+            NEXT_KEY => self.set_volume(volume - STEP),
+            _ => return,
+        }
+        self.remember_volume();
+        self.audio.send(SynthEvent::Chime(72)); // lets you hear the new level
+    }
+
+    pub fn play_key(&mut self, note: u8, down: bool, time_us: u32) {
+        if self.sound.follows_hand() {
+            self.theremin.key(note, down, time::now_us());
+            self.theremin_changed = true;
+            // Other releases go on: they end a note begun with another sound.
+            if down || self.theremin_notes.has(note) {
+                return;
+            }
+        }
+        self.note(note, down, FROM_KEYS, time_us);
+        self.midi.note(note, down);
+    }
+
+    // ---- Settings ----------------------------------------------------------
+
+    /// Each sound has its own chime, so you can tell where you are without looking.
+    fn select_sound(&mut self, mut sound: Sound) {
+        if sound == Sound::Piano && !self.report.has_piano {
+            sound = Sound::Organ;
+        }
+        if self.sound.follows_hand() && sound != self.sound {
+            self.sound_theremin(NoteSet::EMPTY);
+            self.midi.bend(MidiOut::BEND_CENTRE);
+        }
+        self.theremin.release_keys();
+        self.hand_pedal.lift();
+        self.pedal_by_hand = false;
+        self.update_pedal();
+        self.sound = sound;
+        self.audio.send(SynthEvent::SelectSound(sound));
+        self.audio.send(SynthEvent::Chime(match sound {
+            Sound::Organ => 79,
+            Sound::Piano => 72,
+            Sound::Theremin => 84,
+            Sound::Prisoner => 91,
+        }));
+    }
+
+    pub fn next_sound(&mut self) {
+        let after = |sound: Sound| Sound::ALL[(sound as usize + 1) % Sound::ALL.len()];
+        let mut next = after(self.sound);
+        if next == Sound::Piano && !self.report.has_piano {
+            next = after(next);
+        }
+        self.select_sound(next);
+    }
+
+    pub fn set_volume(&mut self, volume: i32) {
+        self.volume = volume.clamp(0, 100) as u8;
+        self.audio.send(SynthEvent::Volume(self.volume));
+    }
+
+    // Only what the player sets with the button and keys is remembered. The console, used by the
+    // test scripts, changes things until the next start.
+    pub fn remember_volume(&mut self) {
+        self.chosen.volume = self.volume;
+        self.settings.remember(self.chosen, time::now_us());
+    }
+    pub fn remember_sound(&mut self) {
+        self.chosen.sound = self.sound;
+        self.settings.remember(self.chosen, time::now_us());
+    }
+
+    pub fn poll_settings(&mut self, now_us: u32) {
+        let audio = &self.audio;
+        // SAFETY: only core 1 reads the flash, and only for notes. While this runs, core 0 sends
+        // no events, so once `flash_is_free` it stays free.
+        unsafe { self.settings.poll(now_us, || audio.flash_is_free()) };
+    }
+
+    pub fn panic(&mut self) {
+        self.hand_pedal.panic();
+        self.pedal_by_hand = false;
+        self.pedal_by_usb = false;
+        self.update_pedal();
+        self.audio.send(SynthEvent::AllOff);
+        self.theremin.panic();
+        self.theremin_notes = NoteSet::EMPTY;
+        self.midi.panic();
+    }
+
+    // ---- Hand: sustain pedal, Theremin and Prisoner ------------------------
+
+    pub fn poll_hand(&mut self, now_us: u32, reading: Option<DistanceReading>) {
+        const REFRESH_US: u32 = 5_000;
+        let fresh = reading.is_some();
+        if let Some(mut reading) = reading {
+            if self.show_readings > 0 {
+                self.show_readings -= 1;
+                let DistanceReading { time_us, mm, status, signal, .. } = reading;
+                self.usb.print(format_args!("D {} {mm} {status} {signal}\n", time_us / 1000));
+            }
+            if let Some((mm, until)) = self.pretend_hand {
+                (reading.mm, reading.valid) = (mm, true);
+                if time::uptime_us() >= until {
+                    self.pretend_hand = None;
+                }
+            }
+            self.hand.update(&reading);
+        }
+        self.hand.tick(now_us);
+        if self.sound == Sound::Piano {
+            self.pedal_by_hand = self.hand_pedal.update(&self.hand);
+            self.update_pedal();
+        }
+        if !self.sound.follows_hand() {
+            return;
+        }
+        if !fresh && !self.theremin_changed && now_us.wrapping_sub(self.theremin_us) < REFRESH_US {
+            return;
+        }
+        self.theremin_us = now_us;
+        self.theremin_changed = false;
+        self.play_theremin(now_us);
+    }
+
+    fn play_theremin(&mut self, now_us: u32) {
+        const FULL_BEND: i32 = Theremin::RANGE as i32 * 256;
+        const CENTRE: i32 = MidiOut::BEND_CENTRE as i32;
+        self.theremin.update(&self.hand, now_us);
+        let bend = self.theremin.bend();
+        self.audio.set_bend(bend);
+        let notes = self.theremin.notes();
+        if !notes.is_empty() {
+            self.midi.bend((CENTRE + i32::from(bend.up) * (CENTRE - 1) / FULL_BEND) as u16);
+        }
+        self.sound_theremin(notes);
+    }
+
+    /// Starts and stops notes so that exactly `wanted` sounds.
+    fn sound_theremin(&mut self, wanted: NoteSet) {
+        let sounding = self.theremin_notes;
+        if wanted == sounding {
+            return;
+        }
+        if sounding.is_empty() {
+            self.midi.restate_range();
+        }
+        // New notes first, so a gliding sound can slide to them from the ones about to end.
+        for (notes, down) in [(wanted.without(sounding), true), (sounding.without(wanted), false)] {
+            for note in notes.iter() {
+                self.note(note, down, FROM_KEYS, 0);
+                self.midi.note(note, down);
+            }
+        }
+        self.theremin_notes = wanted;
+    }
+
+    pub fn set_usb_pedal(&mut self, down: bool) {
+        self.pedal_by_usb = down;
+        self.update_pedal();
+    }
+
+    /// The pedal is down while anyone holds it. Only the hand's part goes out over USB.
+    fn update_pedal(&mut self) {
+        self.midi.pedal(self.pedal_by_hand);
+        let down = self.pedal_by_hand || self.pedal_by_usb;
+        if down != self.pedal_down {
+            self.pedal_down = down;
+            self.audio.send(SynthEvent::Pedal(down));
+        }
+    }
+
+    // ---- USB-MIDI ----------------------------------------------------------
+
+    pub fn poll_midi(&mut self) {
+        while let Some([_, status, first, second]) = self.usb.read_midi() {
+            match (status & 0xF0, first) {
+                (0x90, note) if second != 0 => self.note(note, true, FROM_USB, 0),
+                (0x80 | 0x90, note) => self.note(note, false, FROM_USB, 0),
+                (0xB0, 64) => self.set_usb_pedal(second >= 64),
+                (0xB0, 120 | 123) => self.audio.send(SynthEvent::AllOff),
+                _ => {}
+            }
+        }
+        let usb = &mut self.usb;
+        self.midi.flush(|packet| usb.send_midi(packet));
+    }
+}
