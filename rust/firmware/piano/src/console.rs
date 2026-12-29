@@ -128,6 +128,10 @@ impl Console {
             }
             b'W' => {
                 piano.usb.print(format_args!("hanging core 0\n"));
+                let begin = time::now_us();
+                while time::now_us().wrapping_sub(begin) < 2_000 {
+                    piano.usb.poll(); // lets the text out
+                }
                 loop {
                     chip::cortex_m::asm::nop();
                 }

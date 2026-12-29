@@ -325,7 +325,10 @@ impl<'a> Piano<'a> {
     // ---- USB-MIDI ----------------------------------------------------------
 
     pub fn poll_midi(&mut self) {
-        while let Some([_, status, first, second]) = self.usb.read_midi() {
+        // With no room for more, the PC has to wait. Losing an event could leave the pedal down.
+        while self.audio.has_room()
+            && let Some([_, status, first, second]) = self.usb.read_midi()
+        {
             match (status & 0xF0, first) {
                 (0x90, note) if second != 0 => self.note(note, true, FROM_USB, 0),
                 (0x80 | 0x90, note) => self.note(note, false, FROM_USB, 0),

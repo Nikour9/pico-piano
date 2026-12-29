@@ -84,6 +84,7 @@ The RP2040 tools go into `.tools/`, which is not tracked:
 |---|---|
 | `scripts\build.ps1 host` | Build and run the PC tests |
 | `scripts\build.ps1 firmware` | Build the firmware |
+| `scripts\build.ps1 rust` | Test and build the [Rust version](rust/README.md) |
 | `scripts\flash.ps1` | Flash it over USB, no BOOT button needed |
 | `scripts\midi_check.ps1` | Test keys, pedal, theremin and USB-MIDI on the connected board |
 | `scripts\settings_check.ps1` | Test on the board that volume and sound survive restarts and hangs of either core |
@@ -131,7 +132,8 @@ build\host\tools\render\render.exe build/piano/rich.bin build/piano/demo.txt bui
 | `tests/` | PC tests, built to stop on any arithmetic overflow |
 | `tools/` | Piano sample tools and the offline renderer |
 | `data/` | Key presses recorded from the real keybed; a test checks the key map against them |
-| `docs/` | [Target piano sound](docs/piano-target.md), [fixing a speaker buzz](docs/speaker-buzz.md) |
+| `rust/` | [The whole firmware again in Rust](rust/README.md), with the same sound. Not yet tried on the real board |
+| `docs/` | [Rust against C++](docs/rust-comparison.md), [target piano sound](docs/piano-target.md), [fixing a speaker buzz](docs/speaker-buzz.md) |
 
 | Flash offset | Contents |
 |---|---|

@@ -89,8 +89,13 @@ const parts = {
     await b.go(30); let s = await state(b);
     check('a flood of notes on top of 16 voices does not hurt the sound', s.missed === 0 && s.lost === 0, s);
     for (let i = 0; i < 1500; i++) { b.usb.play(0x90, 40 + i % 60, 100); b.usb.play(0x80, 40 + i % 60, 0); }
-    await b.go(90); await b.ask('p', 1500); s = await state(b);
+    await b.go(90); await b.ask('p', 2600); s = await state(b);
     same('and after far too many nothing keeps sounding', `${s.missed} ${s.voices}`, '0 0');
+    // The pedal goes up at the end of a flood: that must not get lost either.
+    await select(b, 'piano'); await b.go(50); b.usb.play(0xb0, 64, 127); await b.go(5);
+    for (let i = 0; i < 600; i++) b.usb.play(0x80, i & 127, 0);
+    b.usb.play(0xb0, 64, 0); await b.go(60); await b.ask('k60', 1000);
+    s = await state(b); same('a pedal released during a flood is up', `${s.pedal} ${s.voices} ${s.missed}`, 'up 0 0');
     clean(b);
   },
   // The same steps and expectations as scripts/midi_check.ps1, on the real board.

@@ -64,6 +64,12 @@ impl<T: Copy, const N: usize> Producer<'_, T, N> {
         self.queue.head.store(head.wrapping_add(1), Ordering::Release);
         true
     }
+
+    /// At least this many more items fit.
+    pub fn room(&self) -> usize {
+        let head = self.queue.head.load(Ordering::Relaxed);
+        N - head.wrapping_sub(self.queue.tail.load(Ordering::Acquire)) as usize
+    }
 }
 
 pub struct Consumer<'a, T, const N: usize> {

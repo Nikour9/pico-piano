@@ -200,7 +200,9 @@ fn queue_wraps_and_reports_full() {
     let queue = SpscQueue::<i32, 8>::new();
     let (mut tx, mut rx) = queue.split();
     for _ in 0..100 {
+        assert_eq!(tx.room(), 8);
         assert!((0..8).all(|i| tx.push(i)));
+        assert_eq!(tx.room(), 0);
         assert!(!tx.push(99));
         assert!((0..8).all(|i| rx.pop() == Some(i)));
         assert_eq!(rx.pop(), None);

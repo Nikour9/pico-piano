@@ -4,7 +4,7 @@ The project's own code is under the MIT licence in [LICENSE](LICENSE). The part 
 
 ## VL53L0X start-up sequence
 
-The register sequence and values in `core/include/pp/vl53l0x.hpp` come from STMicroelectronics' VL53L0X API
+The register sequence and values in `core/include/pp/vl53l0x.hpp` and `rust/core/src/vl53l0x.rs` come from STMicroelectronics' VL53L0X API
 (STSW-IMG005), as published in [Pololu's VL53L0X library](https://github.com/pololu/vl53l0x-arduino). That library's
 licence file, in full:
 

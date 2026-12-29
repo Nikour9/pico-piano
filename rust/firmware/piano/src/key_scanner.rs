@@ -1,7 +1,7 @@
 //! Scans the keys from a timer interrupt: all 49 of them, 2000 times a second.
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicU32, Ordering::Relaxed, Ordering::SeqCst, compiler_fence},
 };
 
 use chip::{CPU_HZ, cortex_m::peripheral::NVIC, gpio, pac, time};
@@ -67,6 +67,7 @@ impl KeyScanner {
         // SAFETY: within the register's 16 bits, as just checked.
         timer.top().write(|w| unsafe { w.bits(TICK_CYCLES - 1) });
         timer.div().reset(); // undivided
+        compiler_fence(SeqCst); // the scanner is in place before its interrupt can come
         // SAFETY: clears and enables this timer's interrupt; the handler is in the table.
         unsafe {
             pwm.intr().write(|w| w.bits(1 << TIMER));

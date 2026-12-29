@@ -112,6 +112,11 @@ impl Audio {
         }
     }
 
+    /// Room for more events from the PC. The rest of the queue is kept for what the player does.
+    pub fn has_room(&self) -> bool {
+        self.events.room() > QUEUE / 2
+    }
+
     /// True if core 1 has carried out every event sent so far and is playing no recording. It
     /// then leaves the flash alone until the next `send`, so core 0 may write to it.
     pub fn flash_is_free(&self) -> bool {
