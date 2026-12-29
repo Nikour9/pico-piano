@@ -837,7 +837,7 @@ mod tests {
         for pitch in 0..126 << 16 {
             let (note, fraction) = ((pitch >> 16) as usize, pitch as u64 & 0xFFFF);
             let (low, high) = (u64::from(NOTE_STEP[note]), u64::from(NOTE_STEP[note + 1]));
-            assert_eq!(u64::from(step_for(pitch)), low + ((high - low) * fraction >> 16));
+            assert_eq!(u64::from(step_for(pitch)), low + (((high - low) * fraction) >> 16));
         }
     }
 }
