@@ -190,7 +190,7 @@ class UsbHost {
       this.number.in[ep] ^= expected ? 1 : 0;
       this.done(ep, out, at, control & ~(ARMED | FULL));
       if (!expected) { this.board.problem(`USB: packet from endpoint ${ep} lost, wrong number`); return; }
-      if (ep === CONSOLE) this.text += Buffer.from(data).toString('latin1');
+      if (ep === CONSOLE) { this.textFull = data.length === 64; this.text += Buffer.from(data).toString('latin1'); }
       else if (ep === MIDI) { if (data.length % 4) this.board.problem('USB: broken MIDI packet'); this.midiFull = data.length === 64; for (let i = 0; i + 3 < data.length; i += 4) this.midi.push(data.slice(i, i + 4)); }
       else if (ep === 0) {
         if (job.status) { if (data.length) this.board.problem('USB: answer longer than asked'); this.finish(job.got); return; }
@@ -243,7 +243,7 @@ class UsbHost {
   }
   // A new request from the PC: both ends start numbering again.
   clearHalt(address) { return this.control(2, 1, 0, address, 0); }
-  terminal(open) { return this.control(0x21, 0x22, open ? 3 : 0, 0, 0); }
+  terminal(open) { return this.control(0x21, 0x22, open ? 1 : 0, 0, 0); } // like scripts/serial.ps1
   lineCoding(baud) { return this.control(0x21, 0x20, 0, 0, 7, [baud & 255, baud >> 8 & 255, baud >> 16 & 255, 0, 0, 0, 8]); }
   listen(on) { this.listening = on; if (on) for (const ep of [1, CONSOLE, MIDI]) this.serve(ep, false); }
   put(ep, bytes) { this.queue[ep].push(...bytes); this.board.after(5, () => this.serve(ep, true)); }
@@ -357,7 +357,7 @@ export class Board {
     const at = (code) => this.hooks.get(code.charCodeAt(0) | code.charCodeAt(1) << 8);
     this.romCalls = new Map([
       [at('IF'), () => {}],
-      [at('EX'), () => { this.xipOff = true; }],
+      [at('EX'), () => { this.xipOff = true; qspiWrite(0x0c, 3 << 8); }], // and keeps the chip deselected
       [at('FC'), () => { qspiWrite(0x0c, 0); this.chip.deselect(); }],
       [at('RE'), (r) => {
         if (!this.xipOff) this.problem('erase while flash is mapped');
@@ -378,7 +378,7 @@ export class Board {
     ]);
     const read32 = rp.readUint32.bind(rp), read16 = rp.readUint16.bind(rp), read8 = rp.readUint8.bind(rp);
     const flashCheck = (a) => {
-      if (a >= 0x10000000 && a < 0x14000000) { this.flashReads = (this.flashReads ?? 0) + 1; if (this.xipOff) this.problem(`core ${rp.core === second ? 1 : 0} read flash ${a.toString(16)} while unmapped, pc ${rp.core.PC.toString(16)}`); }
+      if (a >= 0x10000000 && a < 0x14000000) { if (this.xipOff || (this.ioQspi.regs.get(0x0c) ?? 0) & 3 << 8) this.problem(`core ${rp.core === second ? 1 : 0} read flash ${a.toString(16)} while unmapped, pc ${rp.core.PC.toString(16)}`); }
     };
     // 0x13... is the uncached window onto the same chip.
     const plain = (a) => (a >= 0x11000000 && a < 0x14000000 ? 0x10000000 + (a & 0xffffff) : a);

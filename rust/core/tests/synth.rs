@@ -192,7 +192,7 @@ fn stealing_takes_what_is_missed_least() {
     (0..16).for_each(|i| r.on(36 + i * 3));
     r.run(0.3);
     r.off(81);
-    r.run(0.15);
+    r.run(0.05);
     r.off(78);
     r.on(85); // takes the place of 81, which has faded further
     r.audio.clear();

@@ -2,7 +2,8 @@
 resolver = "3"
 members = ["core", "firmware/*", "tools/*"]
 # Plain `cargo test` covers what runs on a PC. The firmware has its own target: see .cargo/config.toml.
-default-members = ["core", "tools/parity", "tools/render", "tools/uf2"]
+# parity is left out: it needs a C++ compiler.
+default-members = ["core", "tools/render", "tools/uf2"]
 
 [workspace.package]
 version = "1.0.0"

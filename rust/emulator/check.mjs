@@ -56,6 +56,10 @@ const parts = {
     check('a flood of commands does no harm', (u.text.match(/PIANO/g) ?? []).length >= 2 && (await state(b)).midi === 'on', u.text.length);
     u.text = ''; u.send('x'.repeat(500) + '\nv41\n'); await b.go(20);
     same('a far too long line is ignored', u.text.replace(/pretend.*\n/, ''), 'volume 41\n');
+    same('volume 0 is the least', await b.ask('v-5'), 'volume 0\n');
+    midi(b); await b.ask('k60 200 128', 300); same('there are 128 notes', midi(b), '90 60 100, 80 60 0');
+    u.text = ''; u.send('v5\n'.repeat(6) + 'v41\n'); await b.go(20);
+    same('exactly one full packet of text is followed by a shorter one', `${u.text.length} ${u.textFull}`, '64 false');
     // The PC stops reading, with a program still there.
     u.listen(false); u.text = '';
     for (let i = 0; i < 6; i++) { u.send('i\n'); await b.go(10); }
@@ -121,6 +125,7 @@ const parts = {
     b.usb.play(0xb0, 64, 64); await b.go(5); same('pedal from the PC', (await state(b)).pedal, 'down');
     b.usb.play(0xb0, 64, 63); await b.go(5); same('and up', (await state(b)).pedal, 'up');
     same('nothing is echoed back', midi(b), '');
+    b.usb.play(0xb0, 64, 127); await b.go(5); await b.ask('p'); same('panic lets go of the pedal', (await state(b)).pedal, 'up');
     clean(b);
   },
   async midi2() {
@@ -131,6 +136,8 @@ const parts = {
     await b.go(900);
     same('piano: they stop when the hand leaves', (await state(b)).voices, 0);
     same('piano: the pedal goes out over USB', midi(b), 'B0 64 127, 90 60 100, 90 64 100, 90 67 100, 80 60 0, 80 64 0, 80 67 0, B0 64 0');
+    await b.ask('x150', 60); await b.ask('s', 20);
+    const s = midi(b); check('another sound lets go of the pedal', s.startsWith('B0 64 127, B0 64 0') && (await state(b)).pedal === 'up', s);
     clean(b);
   },
   async midi3() {
@@ -180,7 +187,9 @@ const parts = {
     const chord = [0, 7, 14, 21, 28, 35, 42]; for (const k of chord) b.key(k, true);
     await b.go(20); same('a chord of seven', (await state(b)).voices, 7);
     for (const k of chord) b.key(k, false); await b.go(20);
-    midi(b); b.key(5, true); await b.go(0.3); b.key(5, false); await b.go(10); same('a spike shorter than a scan or two is no key press', midi(b), '');
+    midi(b); for (let k = 0; k < 49; k++) b.key(k, true); await b.go(20); for (let k = 0; k < 49; k++) b.key(k, false); await b.go(20);
+    const all = midi(b).split(', '); same('all keys at once', `${all.length} ${new Set(all).size}`, '98 98');
+    b.key(5, true); await b.go(0.3); b.key(5, false); await b.go(10); same('a spike shorter than a scan or two is no key press', midi(b), '');
     for (let i = 0; i < 8; i++) { b.key(9, i % 2 === 0); await b.go(1.1); } b.key(9, true); await b.go(30);
     same('a bouncing contact is one key press', midi(b), '90 45 100'); b.key(9, false); await b.go(20);
     midi(b); b.key(30, true); await b.go(20); await select(b, 'theremin'); b.key(30, false); await b.go(1000);
@@ -188,13 +197,14 @@ const parts = {
     same('a key held while the sound changes still ends', `${midi(b)} ${s.voices}`, '90 66 100, 80 66 0 0');
     const scans = (await state(b)).scans - s.scans;
     check('2000 scans a second', Math.abs(scans - 200) < 4, scans);
-    same('counted right', `${s.presses} ${s.lost} ${s.missed}`, '58 0 0');
+    same('counted right', `${s.presses} ${s.lost} ${s.missed}`, '107 0 0');
     clean(b);
   },
   async button() {
     const b = await start();
     await select(b, 'organ'); midi(b);
-    b.button = true; await b.go(60); b.key(48, true); await b.go(20); b.key(48, false); await b.go(20);
+    await b.go(900); b.button = true; await b.go(60); b.key(48, true); await b.go(20); b.key(48, false); await b.go(20);
+    same('a change of volume can be heard', (await state(b)).voices, 1);
     b.key(47, true); await b.go(20); b.key(47, false); await b.go(20); b.key(47, true); await b.go(20); b.key(47, false); await b.go(20);
     b.key(20, true); await b.go(20); b.key(20, false); await b.go(20); b.button = false; await b.go(60);
     let s = await state(b);

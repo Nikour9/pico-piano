@@ -32,10 +32,15 @@ board:
 | `cargo run --release -p parity 60` | Plays random music to the C++ and the Rust core and compares every sample. Needs a C++ compiler |
 | `node emulator/check.mjs b2.bin target/piano.uf2` | Runs the finished firmware on an emulated board: keys, sensor, USB, faults, restarts |
 | `node emulator/compare.mjs b2.bin a.uf2 b.uf2` | Compares what two firmwares send to the amplifier |
+| `node emulator/cpu.mjs` | Tests the emulated processor's fast path. Run it after changing `cpu.mjs` |
 
 The emulator needs Node 22, `npm ci` in `emulator/`, and `b2.bin`, the
-[RP2040's boot ROM](https://github.com/raspberrypi/pico-bootrom-rp2040/releases). It cannot judge what depends on real
-electronics: exact timing, the wiring, or Windows' own USB driver.
+[RP2040's boot ROM](https://github.com/raspberrypi/pico-bootrom-rp2040/releases). `check.mjs` takes about a minute on two
+processor cores. Name parts after the firmware to run only those, such as `keys usb`.
+
+It also reports what the real chip would not forgive, such as reading the flash while it is written, a misaligned access or a
+stack overflow. It cannot judge what depends on real electronics: the wiring, Windows' own USB driver, or exact timing. For
+one thing, it reads the piano samples without delay, so its busiest block with 16 piano notes is 35%, against 42% on the board.
 
 | Folder | Contents |
 |---|---|
