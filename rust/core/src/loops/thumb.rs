@@ -7,6 +7,7 @@
 
 use core::{arch::naked_asm, mem::offset_of};
 
+pub use super::plain::limit; // assembly would save next to nothing
 use super::*;
 use crate::synth::Synth;
 use crate::tables::{self, TABLE_SIZE, pack};
@@ -459,51 +460,5 @@ unsafe extern "C" fn filter_loop(run: *mut FilterRun, bus: *mut Bus) {
         mix_limit = const Synth::MIX_LIMIT,
         volume = const offset_of!(FilterRun, volume),
         low = const offset_of!(FilterRun, low),
-    )
-}
-
-pub fn limit(run: &LimitRun, bus: &Bus, out: &mut [i16; BLOCK_FRAMES]) {
-    // SAFETY: the loop uses the whole of `bus`, `out` and `run`.
-    unsafe { limit_loop(run, bus, out) }
-}
-
-/// 16 cycles per sample.
-#[unsafe(naked)]
-unsafe extern "C" fn limit_loop(run: *const LimitRun, bus: *const Bus, out: *mut [i16; BLOCK_FRAMES]) {
-    // r0 gain    r1 bus    r2 out    r3 slope    r5 ceiling    r6 minus the ceiling    r7 end of the bus
-    naked_asm!(
-        "push {{r4, r5, r6, r7, lr}}",
-        "ldmia r0!, {{r4, r5}}",
-        "mov r0, r4",
-        "mov r3, r5",
-        "ldr r5, ={ceiling}",
-        "rsbs r6, r5, #0",
-        "movs r7, #{frames}",
-        "lsls r7, r7, #2",
-        "add r7, r1",
-        "mov r12, r7",
-        "2:",
-        "adds r0, r0, r3",
-        "asrs r7, r0, #12",
-        "ldmia r1!, {{r4}}",
-        "muls r4, r7, r4",
-        "asrs r4, r4, #12",
-        "cmp r4, r5",
-        "bgt 4f",
-        "cmp r4, r6",
-        "blt 5f",
-        "3:",
-        "strh r4, [r2]",
-        "adds r2, #2",
-        "cmp r1, r12",
-        "bne 2b",
-        "pop {{r4, r5, r6, r7, pc}}",
-        "4: mov r4, r5",
-        "b 3b",
-        "5: mov r4, r6",
-        "b 3b",
-        ".pool",
-        frames = const BLOCK_FRAMES,
-        ceiling = const Synth::CEILING,
     )
 }

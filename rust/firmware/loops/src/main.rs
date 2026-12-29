@@ -5,7 +5,7 @@
 #![no_std]
 #![no_main]
 
-use core::{hint::black_box, iter::zip};
+use core::{arch::naked_asm, ffi::c_void, hint::black_box, iter::zip};
 
 use chip::{
     TakeOnce,
@@ -14,8 +14,8 @@ use chip::{
 };
 use pico_piano_core::{
     loops::{
-        Bus, ChorusRun, DELAY_SIZE, FilterRun, LimitRun, MAX_SAMPLE_STEP, PartialsRun, SampleRun, TableRun,
-        WINDOW, plain, thumb,
+        Bus, ChorusRun, DELAY_SIZE, FilterRun, MAX_SAMPLE_STEP, PartialsRun, SampleRun, TableRun, WINDOW,
+        plain, thumb,
     },
     space::Space,
     synth::BLOCK_FRAMES,
@@ -34,7 +34,7 @@ impl Random {
 
     /// Below `n`, which must be small.
     fn below(&mut self, n: u32) -> u32 {
-        (self.next() >> 16) * n >> 16
+        ((self.next() >> 16) * n) >> 16
     }
 
     /// Any number, but often a small one, an extreme one, or one next to a power of two.
@@ -84,7 +84,7 @@ impl Random {
 }
 
 /// The loops under test.
-const NAMES: [&str; 7] = ["table", "sample", "partials", "chorus", "filter", "limit", "space"];
+const NAMES: [&str; 6] = ["table", "sample", "partials", "chorus", "filter", "space"];
 
 #[derive(Clone, Copy)]
 struct Tally {
@@ -98,7 +98,7 @@ struct Bench {
     random: Random,
     tallies: [Tally; NAMES.len()],
     /// Random numbers to mix into. New ones would take longer than the loops.
-    noise: [i32; 4 * BLOCK_FRAMES],
+    noise: [i32; 256],
     delay: [i32; DELAY_SIZE],
     window: [i16; WINDOW],
     rooms: [&'static mut Space; 2],
@@ -114,19 +114,93 @@ fn cycles(work: impl FnOnce()) -> u32 {
     start.wrapping_sub(SYST::get_current()) & 0x00FF_FFFF // it counts down
 }
 
+/// As `cycles`, or `None` if the work spoils one of the registers that a function must hand back unchanged.
+fn clean_cycles<F: FnOnce()>(work: F) -> Option<u32> {
+    unsafe extern "C" fn run<F: FnOnce()>(work: *mut c_void) {
+        // SAFETY: points to the `Some` below, which nothing else uses meanwhile.
+        if let Some(work) = unsafe { (*work.cast::<Option<F>>()).take() } {
+            work();
+        }
+    }
+    let mut work = Some(work);
+    let mut clean = false;
+    // SAFETY: `run` gets the pointer it expects.
+    let taken = cycles(|| clean = unsafe { keeps_registers((&raw mut work).cast(), run::<F>) });
+    clean.then_some(taken)
+}
+
+/// Fills r4 to r11 with their own numbers, calls `run(work)`, and sees whether they are still there.
+#[unsafe(naked)]
+unsafe extern "C" fn keeps_registers(work: *mut c_void, run: unsafe extern "C" fn(*mut c_void)) -> bool {
+    naked_asm!(
+        "push {{r4, r5, r6, r7, lr}}",
+        "mov r4, r8",
+        "mov r5, r9",
+        "mov r6, r10",
+        "mov r7, r11",
+        "push {{r4, r5, r6, r7}}",
+        ".irp n, 8, 9, 10, 11",
+        "movs r4, #\\n",
+        "mov r\\n, r4",
+        ".endr",
+        ".irp n, 4, 5, 6, 7",
+        "movs r\\n, #\\n",
+        ".endr",
+        "blx r1",
+        "movs r0, #0",
+        ".irp n, 4, 5, 6, 7",
+        "subs r\\n, #\\n",
+        "orrs r0, r\\n",
+        ".endr",
+        ".irp n, 8, 9, 10, 11",
+        "mov r4, r\\n",
+        "subs r4, #\\n",
+        "orrs r0, r4",
+        ".endr",
+        "rsbs r1, r0, #0", // 1 if r0 is 0, else 0
+        "adcs r0, r1",
+        "pop {{r4, r5, r6, r7}}",
+        "mov r8, r4",
+        "mov r9, r5",
+        "mov r10, r6",
+        "mov r11, r7",
+        "pop {{r4, r5, r6, r7, pc}}",
+    )
+}
+
+/// Something to write to, between numbers that must stay as they are.
+#[derive(Clone, Copy)]
+struct Fenced<T, const N: usize> {
+    before: [i32; 2],
+    inner: [T; N],
+    after: [i32; 2],
+}
+
+impl<T: Copy + PartialEq, const N: usize> Fenced<T, N> {
+    /// Two of the same: for the assembly, and for plain Rust.
+    fn pair(inner: [T; N]) -> [Self; 2] {
+        [Self { before: [0x1234_5678; 2], inner, after: [0x1234_5678; 2] }; 2]
+    }
+    fn same_as(&self, other: &Self) -> bool {
+        same(&self.before, &other.before)
+            && same(&self.inner, &other.inner)
+            && same(&self.after, &other.after)
+    }
+}
+
 fn same<T: PartialEq>(a: &[T], b: &[T]) -> bool {
     zip(a, b).all(|(a, b)| a == b)
 }
 
 impl Bench {
-    fn record(&mut self, name: usize, same: bool, cycles: [u32; 2]) {
+    fn record(&mut self, name: usize, same: bool, fast: Option<u32>, plain: u32) {
         let tally = &mut self.tallies[name];
-        if same {
+        if same && fast.is_some() {
             tally.same += 1;
         } else {
             tally.different += 1;
         }
-        for (most, now) in zip(&mut tally.cycles, cycles) {
+        for (most, now) in zip(&mut tally.cycles, [fast.unwrap_or(0), plain]) {
             *most = now.max(*most);
         }
     }
@@ -148,10 +222,10 @@ impl Bench {
             _ => (&thumb::THEREMIN, &plain::THEREMIN),
         };
         let bus = self.bus();
-        let (mut runs, mut buses) = ([run; 2], [bus; 2]);
-        let a = cycles(|| thumb::table(&mut runs[0], fast, &mut buses[0]));
-        let b = cycles(|| plain::table(&mut runs[1], slow, &mut buses[1]));
-        self.record(0, runs[0] == runs[1] && same(&buses[0], &buses[1]), [a, b]);
+        let (mut runs, mut buses) = ([run; 2], Fenced::pair(bus));
+        let a = clean_cycles(|| thumb::table(&mut runs[0], fast, &mut buses[0].inner));
+        let b = cycles(|| plain::table(&mut runs[1], slow, &mut buses[1].inner));
+        self.record(0, runs[0] == runs[1] && buses[0].same_as(&buses[1]), a, b);
     }
 
     fn sample(&mut self) {
@@ -168,10 +242,10 @@ impl Bench {
         let (amp, slope) = r.level(1 << 24);
         let run = SampleRun { offset, step, amp, slope, last: 0 };
         let bus = self.bus();
-        let (mut runs, mut buses) = ([run; 2], [bus; 2]);
-        let a = cycles(|| thumb::sample(&mut runs[0], &self.window, &mut buses[0]));
-        let b = cycles(|| plain::sample(&mut runs[1], &self.window, &mut buses[1]));
-        self.record(1, runs[0] == runs[1] && same(&buses[0], &buses[1]), [a, b]);
+        let (mut runs, mut buses) = ([run; 2], Fenced::pair(bus));
+        let a = clean_cycles(|| thumb::sample(&mut runs[0], &self.window, &mut buses[0].inner));
+        let b = cycles(|| plain::sample(&mut runs[1], &self.window, &mut buses[1].inner));
+        self.record(1, runs[0] == runs[1] && buses[0].same_as(&buses[1]), a, b);
     }
 
     fn partials(&mut self) {
@@ -181,10 +255,10 @@ impl Bench {
         let (level, slope) = (levels.map(|l| l.0), levels.map(|l| l.1));
         let run = PartialsRun { phase: r.phase(), step, step_slope, level, slope, last: 0 };
         let bus = self.bus();
-        let (mut runs, mut buses) = ([run; 2], [bus; 2]);
-        let a = cycles(|| thumb::partials(&mut runs[0], &mut buses[0]));
-        let b = cycles(|| plain::partials(&mut runs[1], &mut buses[1]));
-        self.record(2, runs[0] == runs[1] && same(&buses[0], &buses[1]), [a, b]);
+        let (mut runs, mut buses) = ([run; 2], Fenced::pair(bus));
+        let a = clean_cycles(|| thumb::partials(&mut runs[0], &mut buses[0].inner));
+        let b = cycles(|| plain::partials(&mut runs[1], &mut buses[1].inner));
+        self.record(2, runs[0] == runs[1] && buses[0].same_as(&buses[1]), a, b);
     }
 
     fn chorus(&mut self) {
@@ -196,12 +270,13 @@ impl Bench {
         };
         let run = ChorusRun { position: r.next(), time, slope };
         let (input, bus) = (self.bus(), self.bus());
-        let (mut runs, mut buses, mut delays) = ([run; 2], [bus; 2], [self.delay; 2]);
-        let a = cycles(|| thumb::chorus(&mut runs[0], &mut delays[0], &input, &mut buses[0]));
-        let b = cycles(|| plain::chorus(&mut runs[1], &mut delays[1], &input, &mut buses[1]));
-        let same = runs[0] == runs[1] && same(&buses[0], &buses[1]) && same(&delays[0], &delays[1]);
-        self.record(3, same, [a, b]);
-        self.delay = delays[1];
+        let (mut runs, mut buses, mut delays) = ([run; 2], Fenced::pair(bus), Fenced::pair(self.delay));
+        let a =
+            clean_cycles(|| thumb::chorus(&mut runs[0], &mut delays[0].inner, &input, &mut buses[0].inner));
+        let b = cycles(|| plain::chorus(&mut runs[1], &mut delays[1].inner, &input, &mut buses[1].inner));
+        let same = runs[0] == runs[1] && buses[0].same_as(&buses[1]) && delays[0].same_as(&delays[1]);
+        self.record(3, same, a, b);
+        self.delay = delays[1].inner;
     }
 
     fn filter(&mut self) {
@@ -211,22 +286,10 @@ impl Bench {
         let run = FilterRun { volume, slope, low, highest: 0, lowest: 0 };
         let shift = r.below(32);
         let bus = self.bus().map(|x| x >> shift);
-        let (mut runs, mut buses) = ([run; 2], [bus; 2]);
-        let a = cycles(|| thumb::filter(&mut runs[0], &mut buses[0]));
-        let b = cycles(|| plain::filter(&mut runs[1], &mut buses[1]));
-        self.record(4, runs[0] == runs[1] && same(&buses[0], &buses[1]), [a, b]);
-    }
-
-    fn limit(&mut self) {
-        let r = &mut self.random;
-        let (gain, slope) = r.level(1 << 24);
-        let run = LimitRun { gain, slope };
-        let shift = r.below(32);
-        let bus = self.bus().map(|x| x >> shift);
-        let mut outs = [[0; BLOCK_FRAMES]; 2];
-        let a = cycles(|| thumb::limit(&run, &bus, &mut outs[0]));
-        let b = cycles(|| plain::limit(&run, &bus, &mut outs[1]));
-        self.record(5, same(&outs[0], &outs[1]), [a, b]);
+        let (mut runs, mut buses) = ([run; 2], Fenced::pair(bus));
+        let a = clean_cycles(|| thumb::filter(&mut runs[0], &mut buses[0].inner));
+        let b = cycles(|| plain::filter(&mut runs[1], &mut buses[1].inner));
+        self.record(4, runs[0] == runs[1] && buses[0].same_as(&buses[1]), a, b);
     }
 
     /// The two rooms are never reset: they get the same music, with pauses that let them fall silent.
@@ -256,19 +319,20 @@ impl Bench {
             _ => self.noise[i].wrapping_rem(level).wrapping_mul(1 + (self.noise[i + 100] & 3)),
         });
         let out: [i32; N] = core::array::from_fn(|i| self.noise[i]);
-        let mut outs = [out; 2];
+        let mut outs = Fenced::pair(out);
         let [fast, slow] = &mut self.rooms;
         let resting = fast.resting() && level == 0;
-        let a = cycles(|| fast.process(&input, &mut outs[0]));
-        let b = cycles(|| slow.process_plain(&input, &mut outs[1]));
-        let mut same = same(&outs[0], &outs[1]) && fast.resting() == slow.resting();
+        let a = clean_cycles(|| fast.process(&input, &mut outs[0].inner));
+        let b = cycles(|| slow.process_plain(&input, &mut outs[1].inner));
+        let mut same = outs[0].same_as(&outs[1]) && fast.resting() == slow.resting();
         // A wrong number in a line stays there for at least 34 blocks.
         self.room_blocks += 1;
         if self.room_blocks.is_multiple_of(32) {
             same &= fast.same_as(slow);
         }
         if !resting || !same {
-            self.record(6, same, if N == BLOCK_FRAMES { [a, b] } else { [0; 2] });
+            let ours = N == BLOCK_FRAMES;
+            self.record(5, same, a.map(|a| if ours { a } else { 0 }), if ours { b } else { 0 });
         }
         self.bus(); // stirs the noise
     }
@@ -309,15 +373,8 @@ extern "C" fn main() -> ! {
         random,
     };
     loop {
-        for test in [
-            Bench::table,
-            Bench::sample,
-            Bench::partials,
-            Bench::chorus,
-            Bench::filter,
-            Bench::limit,
-            Bench::space,
-        ] {
+        for test in [Bench::table, Bench::sample, Bench::partials, Bench::chorus, Bench::filter, Bench::space]
+        {
             test(black_box(&mut bench));
             usb.poll();
         }

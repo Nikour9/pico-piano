@@ -11,7 +11,7 @@ do {
   await board.go(200);
   const text = await board.ask('i', 15);
   results = [...text.matchAll(/(\w+) same=(\d+) different=(\d+) cycles=(\d+) plain=(\d+)/g)].map(([, name, ...n]) => [name, ...n.map(Number)]);
-  if (results.length !== 7) { board.problem(`unexpected report: ${text}`); break; }
+  if (results.length !== 6) { board.problem(`unexpected report: ${text}`); break; }
 } while (results.every(([, , different]) => !different) && results.some(([, same]) => same < blocks) && !problems().length);
 
 for (const [name, same, different, fast, plain] of results)

@@ -32,16 +32,25 @@ board:
 | `cargo run --release -p parity 60` | Plays random music to the C++ and the Rust core and compares every sample. Needs a C++ compiler |
 | `node emulator/check.mjs b2.bin target/piano.uf2` | Runs the finished firmware on an emulated board: keys, sensor, USB, faults, restarts |
 | `node emulator/compare.mjs b2.bin a.uf2 b.uf2` | Compares what two firmwares send to the amplifier |
+| `node emulator/loops.mjs b2.bin target/loops.uf2` | Runs the synth's assembly loops against the plain Rust ones on random and extreme numbers. Takes a minute |
 
 The emulator needs Node 22, `npm ci` in `emulator/`, and `b2.bin`, the
 [RP2040's boot ROM](https://github.com/raspberrypi/pico-bootrom-rp2040/releases). It cannot judge what depends on real
 electronics: exact timing, the wiring, or Windows' own USB driver.
+
+`loops.uf2` is built like the piano:
+
+```sh
+cargo build --release --target thumbv6m-none-eabi -p loops
+cargo run --release -p uf2 -- target/thumbv6m-none-eabi/release/loops target/loops.uf2
+```
 
 | Folder | Contents |
 |---|---|
 | `core/` | Portable code: synth, key map, hand tracking, sensor driver, MIDI, saved settings |
 | `firmware/chip/` | Start-up, clocks, flash, watchdog and USB of the RP2040 |
 | `firmware/piano/`, `firmware/probe/` | The instrument, and the key-matrix tool |
+| `firmware/loops/` | The test of the assembly loops. It also runs on the board: `i` on the console prints the result |
 | `tools/` | `parity`, `render` (plays a score into a WAV) and `uf2` |
 | `emulator/` | The emulated board, based on [rp2040js](https://github.com/wokwi/rp2040js) |
 
