@@ -66,7 +66,7 @@ class FlashChip extends BasePeripheral {
       const selected = ((this.board.ioQspi.regs.get(0x0c) ?? 0) >> 8 & 3) === 2;
       if (!selected) { this.index = 0; this.rx.push(2); return; } // stage 2 asks for the status: quad is on
       if (this.index === 0) this.command = value;
-      const id = [0, 0xa1, 0x40, 0x16], serial = [0, 0, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4];
+      const id = [0, 0xa1, 0x40, this.board.chipSize], serial = [0, 0, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4];
       this.rx.push((this.command === 0x9f ? id : this.command === 0x4b ? serial : [])[this.index++] ?? 0);
       return;
     }
@@ -253,7 +253,8 @@ export class Board {
     this.flash = new Uint8Array(16 << 20).fill(0xff);
     for (const f of uf2) loadUf2(f, this.flash);
     if (bank) this.flash.set(bank, 0x40000);
-    this.nap = 100; // microseconds; 0 to run every turn of the main loop
+    this.chipSize = 22; // log2 of its bytes
+    this.nap = 100; // microseconds the main loop may rest for while nothing happens; 0 to run every turn, for measuring
     this.pressed = new Set(); this.button = false; this.audio = []; this.record = true; this.boots = 0; this.problems = []; this.flashLog = [];
     this.onFault = onFault;
     this.sensor = new Sensor(this);
@@ -525,7 +526,7 @@ export class Board {
   }
 
   // Runs both cores for this many microseconds of board time. The one that is behind goes on until it has
-  // overtaken the other, or until something else is due.
+  // overtaken the other, or until something else is due. Returns how many microseconds too far it went.
   run(us) {
     let until = this.micros + us;
     while (this.micros < until) {
@@ -533,18 +534,19 @@ export class Board {
       const { rp } = this, [a, b] = this.cores, clock = rp.clock, ns = 1e9 / rp.clkSys;
       const core = a.waiting || (!b.waiting && b.t < a.t) ? b : a, other = core === a ? b : a;
       if (core.waiting) { // both asleep
-        const wait = Math.max(clock.nanosToNextAlarm, 1); clock.tick(wait); this.now += wait / ns;
+        const wait = Math.max(clock.nanosToNextAlarm, 1); this.now += wait / ns; clock.tick(wait);
         a.t = Math.max(a.t, this.now); b.t = Math.max(b.t, this.now); continue;
       }
       const alarm = clock.nextAlarm, due = this.now + clock.nanosToNextAlarm / ns;
       rp.core = core; rp.ppb = this.ppbs[core.id];
       do {
-        if (core.t >= due) { clock.tick((core.t - this.now) * ns); this.now = core.t; break; }
+        if (core.t >= due) { this.now = due; clock.tick(clock.nanosToNextAlarm); break; } // one event at a time: it may change everything
         if (core.t > this.now) { clock.nanosCounter += (core.t - this.now) * ns; this.now = core.t; }
         this.step(core, ns);
-        if (this.bootloader) return;
+        if (this.bootloader) return 0;
       } while (!core.waiting && (other.waiting || core.t <= other.t) && clock.nextAlarm === alarm && !this.wantReset);
     }
+    return this.micros - until;
   }
   step(core, ns) {
     const pc = core.PC;
@@ -590,7 +592,7 @@ export class Board {
     if (news) core.napUntil = 0;
   }
   // Lets promises of the USB host settle between slices.
-  async go(ms) { for (let left = ms * 1000; left > 0; left -= 250) { this.run(Math.min(left, 250)); await null; await null; await null; if (this.bootloader) return; } }
+  async go(ms) { for (let left = ms * 1000; left > 0;) { const slice = Math.min(left, 250); left -= slice + this.run(slice); await null; await null; await null; if (this.bootloader) return; } }
   async until(test, ms = 2000) { for (let t = 0; t < ms; t += 1) { if (test()) return true; await this.go(1); } return false; }
   async ask(text, ms = 20) { this.usb.text = ''; this.usb.send(text + '\n'); await this.go(ms); return this.usb.text; }
   key(k, down) { down ? this.pressed.add(k) : this.pressed.delete(k); }

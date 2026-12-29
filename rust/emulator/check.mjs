@@ -109,14 +109,16 @@ const parts = {
     await b.go(1200); midi(b);
     await b.ask('k84', 60); await b.ask('p', 250);
     same('panic ends the note, then resets', midi(b), '90 84 100, 80 84 0, B0 64 0, B0 123 0, B0 120 0, E0 0 64');
-    b.usb.play(0x90, 60, 100); b.usb.play(0x90, 64, 100); await b.go(20);
+    b.usb.play(0x95, 60, 100); b.usb.play(0x90, 64, 1); await b.go(20);
     same('PC plays two notes', (await state(b)).voices, 2);
-    b.usb.play(0x90, 60, 0); b.usb.play(0x80, 64, 0); await b.go(350);
+    b.usb.play(0x95, 60, 0); b.usb.play(0x80, 64, 0); await b.go(350);
     same('PC releases them', (await state(b)).voices, 0);
-    b.usb.play(0x90, 60, 100); await b.go(20); b.usb.play(0xb0, 123, 0); await b.go(350);
-    same('all-notes-off from the PC', (await state(b)).voices, 0);
-    b.usb.play(0xb0, 64, 127); await b.go(5); same('pedal from the PC', (await state(b)).pedal, 'down');
-    b.usb.play(0xb0, 64, 0); await b.go(5); same('and up', (await state(b)).pedal, 'up');
+    for (const [name, number] of [['notes', 123], ['sound', 120]]) {
+      b.usb.play(0x90, 60, 100); await b.go(20); b.usb.play(0xb0, number, 0); await b.go(350);
+      same(`all-${name}-off from the PC`, (await state(b)).voices, 0);
+    }
+    b.usb.play(0xb0, 64, 64); await b.go(5); same('pedal from the PC', (await state(b)).pedal, 'down');
+    b.usb.play(0xb0, 64, 63); await b.go(5); same('and up', (await state(b)).pedal, 'up');
     same('nothing is echoed back', midi(b), '');
     clean(b);
   },
@@ -176,8 +178,12 @@ const parts = {
     midi(b); b.key(5, true); await b.go(0.3); b.key(5, false); await b.go(10); same('a spike shorter than a scan or two is no key press', midi(b), '');
     for (let i = 0; i < 8; i++) { b.key(9, i % 2 === 0); await b.go(1.1); } b.key(9, true); await b.go(30);
     same('a bouncing contact is one key press', midi(b), '90 45 100'); b.key(9, false); await b.go(20);
-    const s = await state(b);
-    same('counted right', `${s.presses} ${s.lost} ${s.missed}`, '57 0 0');
+    midi(b); b.key(30, true); await b.go(20); await select(b, 'theremin'); b.key(30, false); await b.go(1000);
+    const s = await state(b); await b.go(92);
+    same('a key held while the sound changes still ends', `${midi(b)} ${s.voices}`, '90 66 100, 80 66 0 0');
+    const scans = (await state(b)).scans - s.scans;
+    check('2000 scans a second', Math.abs(scans - 200) < 4, scans);
+    same('counted right', `${s.presses} ${s.lost} ${s.missed}`, '58 0 0');
     clean(b);
   },
   async button() {
@@ -220,18 +226,19 @@ const parts = {
   },
   async hang1() {
     const b = await start();
-    await b.ask('v35'); await select(b, 'theremin'); await b.ask('m', 1100);
+    await b.ask('v0'); await select(b, 'theremin'); await b.ask('m', 1100);
     b.usb.text = ''; b.usb.send('W\n'); await b.go(5); same('says so first', b.usb.text, 'hanging core 0\n');
-    await b.until(() => b.boots === 2, 700); await b.until(() => b.usb.ready, 1000); await b.go(20);
-    const s = await state(b); same('recovers from a main-loop hang', `${s.reset} ${s.volume} ${s.sound} ${s.missed}`, 'main-loop-stall 35 theremin 0');
+    await b.go(400); same('waits half a second', b.boots, 1);
+    await b.until(() => b.boots === 2, 300); await b.until(() => b.usb.ready, 1000); await b.go(20);
+    const s = await state(b); same('recovers from a main-loop hang, and is not silent', `${s.reset} ${s.volume} ${s.sound} ${s.missed}`, 'main-loop-stall 10 theremin 0');
     clean(b);
   },
   async hang2() {
     const b = await start();
     await select(b, 'piano'); await b.ask('h1'); await b.ask('k48 55', 100); b.usb.send('A\n'); await b.until(() => b.boots === 2, 900); await b.until(() => b.usb.ready, 1000); await b.go(20);
     const s = await state(b); same('recovers from an audio hang during a chord', `${s.reset} ${s.sound} ${s.missed}`, 'audio-core-stall piano 0');
-    b.usb.send('R\n'); await b.until(() => b.boots === 3, 200); await b.until(() => b.usb.ready, 1000); await b.go(20);
-    same('and forgets the reason afterwards', (await state(b)).reset, 'power-on');
+    b.usb.send('W\n'); await b.until(() => b.boots === 3, 700); await b.until(() => b.usb.ready, 1000); await b.go(20);
+    same('and knows the next reason from this one', (await state(b)).reset, 'main-loop-stall');
     b.problems = b.problems.filter((p) => !/late/.test(p)); b.underruns = 0;
     clean(b);
   },
@@ -243,6 +250,8 @@ const parts = {
     b.sensor.plugged = true; check('and works again once plugged in', await b.until(() => false, 700) || (await state(b)).sensor === 'ok', await state(b));
     await worst('wires stuck', async () => { b.sensor.jammed = true; await b.go(250); });
     b.sensor.jammed = false; await b.go(700); same('works again', (await state(b)).sensor, 'ok');
+    // Cut off in the middle of a byte it holds the data wire, until it has been clocked to the end of it.
+    b.sensor.holding = 9; await b.go(900); same('works again after being cut off', `${(await state(b)).sensor} ${b.sensor.holding}`, 'ok 0');
     await worst('gone quiet', async () => { b.sensor.quiet = true; await b.go(400); });
     b.sensor.quiet = false; await b.go(700); same('works again', (await state(b)).sensor, 'ok');
     clean(b);
@@ -253,22 +262,34 @@ const parts = {
     const s = await state(b); same('plays without sensor and without recordings', `${s.sensor} ${s.bank} ${s.sound} ${s.missed}`, 'missing missing organ 0');
     await b.ask('s'); same('and skips the piano', (await state(b)).sound, 'theremin');
     clean(b);
+    const small = new Board({ bootrom, uf2: [uf2] }); small.record = false; small.chipSize = 21;
+    await small.until(() => small.usb.ready, 1500); await small.go(20); await small.ask('v33'); await small.ask('m', 1100);
+    const t = await state(small); same('a chip of 2 MB has no room for settings, and is left alone', `${t.flash} ${t.state} ${small.flashLog.length}`, '2048 off 0');
+    clean(small);
   },
   async badBank() {
     const bank = makeBank(); bank[5000] ^= 1;
-    const b = await start({ bank });
-    const s = await state(b); same('a damaged bank is not played', `${s.bank} ${s.sound}`, 'missing organ');
+    const b = new Board({ bootrom, uf2: [uf2], bank }); b.record = false;
+    b.flash.fill(0x5a, 0x3f0000, 0x400000); // rubbish where the settings belong takes a while to erase
+    await b.go(300); b.key(24, true); await b.go(10); b.key(24, false);
+    await b.until(() => b.usb.ready, 1500); await b.go(20);
+    let s = await state(b); same('a damaged bank is not played', `${s.bank} ${s.sound}`, 'missing organ');
+    same('keys are read even while the flash is being erased', s.presses, 1);
+    await b.ask('v33'); await b.ask('m', 1100); s = await state(b);
+    same('and then settings can be saved', `${s.state} ${s.kept} ${s.room}`, 'ok 33/organ 4095');
     clean(b);
   },
   async load() {
-    const b = await start();
+    const b = await start(); b.nap = 0;
     for (const sound of ['organ', 'piano', 'theremin', 'prisoner']) {
       await select(b, sound); await b.go(120); await b.ask('r', 5); await b.ask('l', 90);
       const s = await state(b); console.log(`      ${sound}: 16 voices take ${s.max}% of core 1, longest main loop ${s.loopMax} us`);
       check(`${sound}: 16 voices in time`, s.missed === 0 && s.voices === 16 && s.max < 80, s);
       await b.ask('p', 60);
     }
-    const [zero, one] = b.lowestStack; console.log(`      stack: core 0 ${0x20042000 - zero} bytes`);
+    const [zero, one] = b.lowestStack, spare = one - 0x20000000 - b.cores[1].guardEnd;
+    console.log(`      stack: core 0 ${0x20042000 - zero} bytes, core 1 has ${spare} to spare`);
+    check('both stacks have room', 0x20042000 - zero <= 8192 && spare > 500);
     clean(b);
   },
 };
