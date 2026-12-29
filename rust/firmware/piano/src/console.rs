@@ -201,12 +201,13 @@ fn print_status(piano: &mut Piano) {
         report.bank_check.took_us / 1000,
     ));
     usb.print(format_args!(
-        "audio now={now}.{now_tenths}% max={top}.{top_tenths}% missed={} blocks={} voices={} peak={} vol={}\n",
+        "audio now={now}.{now_tenths}% max={top}.{top_tenths}% missed={} blocks={} voices={} peak={} vol={} spare={}us\n",
         stat(&STATS.missed),
         stat(&STATS.blocks),
         stat(&STATS.voices),
         stat(&STATS.peak),
         piano.volume,
+        stat(&STATS.least_spare) / (chip::CPU_HZ / SECOND_US as u32),
     ));
     let midi = if usb.mounted() { "on" } else { "off" };
     usb.print(format_args!(

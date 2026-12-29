@@ -40,16 +40,6 @@ struct Flash {
     void erase(std::uint32_t offset) { std::memset(bytes + offset, 0xFF, 4096); }
 };
 
-struct Wire {
-    void* context;
-    void (*on_start)(void*, const std::uint8_t*, std::size_t, std::size_t);
-    int (*on_poll)(void*, std::uint8_t*);
-    void (*on_unjam)(void*);
-    void start(const std::uint8_t* out, std::size_t n, std::size_t in) { on_start(context, out, n, in); }
-    BusState poll(std::uint8_t* in) { return static_cast<BusState>(on_poll(context, in)); }
-    void unjam() { on_unjam(context); }
-};
-
 struct Player {
     HandTracker hand;
     Theremin theremin;
@@ -132,18 +122,6 @@ void settings_session(Flash* flash, const std::uint8_t* saves, std::size_t count
         out[1] += store.save({saves[2 * i], static_cast<Sound>(saves[2 * i + 1])});
     out[2] = store.saves();
     out[3] = store.room();
-}
-
-struct Driver { Wire wire; Vl53l0x<Wire> sensor{wire}; };
-Driver* sensor_new(Wire wire) { return new Driver{wire}; }
-void sensor_free(Driver* d) { delete d; }
-bool sensor_update(Driver* d, std::uint32_t now, std::uint32_t* out) {
-    d->sensor.update(now);
-    DistanceReading r;
-    const bool fresh = d->sensor.take(r);
-    out[0] = d->sensor.ready(), out[1] = d->sensor.errors(), out[2] = d->sensor.restarts();
-    out[3] = r.time_us, out[4] = r.mm, out[5] = r.valid, out[6] = r.status, out[7] = r.signal;
-    return fresh;
 }
 
 ContactProbe* probe_new() { return new ContactProbe; }

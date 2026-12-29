@@ -25,9 +25,9 @@ async function start(options = {}) {
 }
 async function state(board) {
   const text = await board.ask('i', 8);
-  const m = text.match(/^PIANO up=(\d+)s reset=(\S+) sound=(\w+) flash=(\d+)KB bank=(\w+) check=\d+ms\naudio now=([\d.]+)% max=([\d.]+)% missed=(\d+) blocks=(\d+) voices=(\d+) peak=(\d+) vol=(\d+)\nkeys presses=(\d+) scans=(\d+) lost=(\d+) wait_max=(\d+)us loop_max=(\d+)us midi=(\w+)\nhand sensor=(\w+) errors=(\d+) restarts=(\d+) at=(-?\d+)mm pedal=(\w+)\nsettings state=(\w+) kept=(\d+\/\w+) saves=(\d+) room=(\d+) write_max=(\d+)us\n(?:crash .*\n)?$/);
+  const m = text.match(/^PIANO up=(\d+)s reset=(\S+) sound=(\w+) flash=(\d+)KB bank=(\w+) check=\d+ms\naudio now=([\d.]+)% max=([\d.]+)% missed=(\d+) blocks=(\d+) voices=(\d+) peak=(\d+) vol=(\d+) spare=(\d+)us\nkeys presses=(\d+) scans=(\d+) lost=(\d+) wait_max=(\d+)us loop_max=(\d+)us midi=(\w+)\nhand sensor=(\w+) errors=(\d+) restarts=(\d+) at=(-?\d+)mm pedal=(\w+)\nsettings state=(\w+) kept=(\d+\/\w+) saves=(\d+) room=(\d+) write_max=(\d+)us\n(?:crash .*\n)?$/);
   if (!m) throw new Error(`strange status: ${JSON.stringify(text)}`);
-  const names = 'up reset sound flash bank now max missed blocks voices peak volume presses scans lost waitMax loopMax midi sensor errors restarts at pedal state kept saves room writeMax'.split(' ');
+  const names = 'up reset sound flash bank now max missed blocks voices peak volume spare presses scans lost waitMax loopMax midi sensor errors restarts at pedal state kept saves room writeMax'.split(' ');
   return Object.fromEntries(names.map((n, i) => [n, /^-?[\d.]+$/.test(m[i + 1]) ? Number(m[i + 1]) : m[i + 1]]));
 }
 async function select(board, sound) { for (let i = 0; i < 4 && (await state(board)).sound !== sound; i++) await board.ask('s', 5); }
@@ -316,12 +316,28 @@ const parts = {
     await smooth('and the sound finds back into step'); b.underruns = 0;
     clean(b);
   },
+  // Core 1 starts each block as late as it dares. The most that notes can suddenly ask for must still fit.
+  async crowd() {
+    const b = await start();
+    const notes = (on, from, count) => { for (let i = 0; i < count; i++) b.usb.play(on ? 0x90 : 0x80, from + i, 100); };
+    const step = async (name, act) => {
+      await b.ask('r', 4); act(); await b.go(60);
+      const s = await state(b); check(`${name}: ${s.spare} us to spare`, s.missed === 0 && s.spare > 80, s);
+    };
+    await step('32 piano notes', () => notes(true, 36, 32)); await step('32 more in their place', () => notes(true, 68, 32));
+    await select(b, 'theremin'); await step('then theremin', () => notes(true, 36, 32)); notes(false, 36, 32); await b.go(10);
+    await select(b, 'prisoner'); await step('prisoner while those fade', () => notes(true, 50, 32)); await step('32 more', () => notes(true, 82, 32));
+    await step('all of them end', () => b.usb.play(0xb0, 123, 0)); await b.go(4000);
+    await step('the room wakes up', () => notes(true, 50, 16));
+    await step('on and off', () => { for (let i = 0; i < 4; i++) { notes(true, 70, 16); notes(false, 70, 16); } });
+    clean(b);
+  },
   async load() {
     const b = await start(); b.nap = 0;
     for (const sound of ['organ', 'piano', 'theremin', 'prisoner']) {
       await select(b, sound); await b.go(120); await b.ask('r', 5); await b.ask('l', 90);
-      const s = await state(b); console.log(`      ${sound}: 16 voices take ${s.max}% of core 1, longest main loop ${s.loopMax} us`);
-      check(`${sound}: 16 voices in time`, s.missed === 0 && s.voices === 16 && s.max < 80, s);
+      const s = await state(b); console.log(`      ${sound}: ${s.voices} voices take ${s.max}% of core 1, longest main loop ${s.loopMax} us`);
+      check(`${sound}: 32 voices in time`, s.missed === 0 && s.voices === 32 && s.max < 75, s);
       await b.ask('p', 60);
     }
     const [zero, one] = b.lowestStack, spare = one - 0x20000000 - b.cores[1].guardEnd;

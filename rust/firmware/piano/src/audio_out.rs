@@ -33,6 +33,7 @@ pub struct Stats {
     pub last_cycles: AtomicU32,
     pub max_cycles: AtomicU32,
     pub max_wait_us: AtomicU32, // key event to start of rendering
+    pub least_spare: AtomicU32, // cycles between a block being ready and its turn
     pub peak: AtomicU32,
     pub voices: AtomicU32,
     pub reset_peaks: AtomicBool,
@@ -44,6 +45,7 @@ pub static STATS: Stats = Stats {
     last_cycles: AtomicU32::new(0),
     max_cycles: AtomicU32::new(0),
     max_wait_us: AtomicU32::new(0),
+    least_spare: AtomicU32::new(CYCLES_PER_BLOCK),
     peak: AtomicU32::new(0),
     voices: AtomicU32::new(0),
     reset_peaks: AtomicBool::new(false),
@@ -151,14 +153,14 @@ struct Core1 {
 }
 
 // Cycles, measured on the emulated board and rounded up.
-/// A new voice in its first block, whichever sound, even in the place of a cheaper one.
-const NEW_VOICE: u32 = 13_000;
+/// A new Prisoner note when all voices are in use, in the place of a cheaper one.
+const NEW_VOICE: u32 = 8_000;
 /// Any other event.
 const EVENT: u32 = 2_500;
-/// The room waking up (29,000), and small changes from block to block.
-const RESERVE: u32 = 32_000;
+/// The room waking up (10,500), and what the emulated board cannot know.
+const RESERVE: u32 = 20_000;
 /// Rendering starts so late that this many new notes still fit.
-const NEW_NOTES: u32 = 4;
+const NEW_NOTES: u32 = 5;
 
 impl Core1 {
     fn run(mut self, dma: &pac::DMA, pio: &pac::PIO0) -> ! {
@@ -175,9 +177,7 @@ impl Core1 {
             // The later it starts, the newer the keys it hears.
             let known = self.usual + self.usual / 8 + RESERVE;
             let left = output.wait_until_left(block, known + NEW_NOTES * NEW_VOICE);
-            // A block begun at once has time for anything: 16 of the dearest voices starting take 76% of it.
-            let late = left < CYCLES_PER_BLOCK / 16 * 15;
-            self.render(output.block(block), if late { left.saturating_sub(known) } else { u32::MAX });
+            self.render(output.block(block), left.saturating_sub(known));
             output.check_in_time(block);
         }
     }
@@ -192,6 +192,7 @@ impl Core1 {
             for peak in [&STATS.max_cycles, &STATS.max_wait_us, &STATS.peak] {
                 peak.store(0, Relaxed);
             }
+            STATS.least_spare.store(CYCLES_PER_BLOCK, Relaxed);
             STATS.reset_peaks.store(false, Relaxed);
         }
 
@@ -211,11 +212,14 @@ impl Core1 {
             }
             // A new note depends on it, and core 0 sets it before it sends the note.
             self.synth.set_bend(Bend::unpack(BEND.load(Relaxed)));
-            let starts = matches!(
+            let costly = matches!(
                 event,
-                SynthEvent::NoteOn { .. } | SynthEvent::UsbNote { .. } | SynthEvent::Chime(_)
+                SynthEvent::NoteOn { .. }
+                    | SynthEvent::UsbNote { .. }
+                    | SynthEvent::Chime(_)
+                    | SynthEvent::LetGo(_)
             );
-            spare = spare.saturating_sub(if starts { NEW_VOICE } else { EVENT });
+            spare = spare.saturating_sub(if costly { NEW_VOICE } else { EVENT });
             self.synth.handle(event);
             self.taken = self.taken.wrapping_add(1);
         }
@@ -390,12 +394,15 @@ impl<'a> Output<'a> {
         usize::from(self.dma.ch(0).ch_ctrl_trig().read().busy().bit())
     }
 
+    /// How many cycles the other block has still to play.
+    fn left(&self, block: usize) -> u32 {
+        self.dma.ch(1 - block).ch_trans_count().read().bits() * (CPU_HZ / SAMPLE_RATE)
+    }
+
     /// Waits until the other block has at most this many cycles to play, and says how many it has.
     fn wait_until_left(&self, block: usize, cycles: u32) -> u32 {
-        const CYCLES_PER_FRAME: u32 = CPU_HZ / SAMPLE_RATE;
-        let playing = self.dma.ch(1 - block).ch_trans_count();
         loop {
-            let left = playing.read().bits() * CYCLES_PER_FRAME;
+            let left = self.left(block);
             if left <= cycles {
                 return left;
             }
@@ -413,6 +420,9 @@ impl<'a> Output<'a> {
         // If the other block has finished meanwhile, this one was needed before it was ready.
         if self.dma.intr().read().bits() & 1 << (1 - block) != 0 {
             STATS.missed.store(STATS.missed.load(Relaxed) + 1, Relaxed);
+            STATS.least_spare.store(0, Relaxed);
+        } else {
+            STATS.least_spare.store(STATS.least_spare.load(Relaxed).min(self.left(block)), Relaxed);
         }
     }
 }
