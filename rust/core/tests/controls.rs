@@ -23,6 +23,13 @@ fn key_press_is_fast_and_release_is_clean() {
 fn key_ignores_single_scan_spikes() {
     let mut k = KeyDebouncer::new();
     assert!((0..200).all(|i| k.update(i % 2 == 0).is_none()));
+    while !k.down() {
+        k.update(true);
+    }
+    while k.down() {
+        k.update(false);
+    }
+    assert!(k.update(true).is_none()); // nor right after a release
 }
 
 struct ButtonRig {
@@ -167,6 +174,12 @@ fn midi_panic_order() {
     assert_eq!(sent[6][1..3], [0x90, 50]);
     midi.note(36, false); // the held key is released later: nothing more to send
     assert!(flush(&mut midi).is_empty());
+
+    midi.pedal(true);
+    flush(&mut midi);
+    midi.panic(); // lets go of the pedal too, and does not press it again
+    let sent = flush(&mut midi);
+    assert!(sent.len() == 6 && sent.iter().all(|p| p[1..] != [0xB0, 64, 127]));
 }
 
 #[test]
@@ -214,11 +227,12 @@ fn queue_wraps_and_reports_full() {
 
 #[test]
 fn queue_works_between_threads() {
-    static QUEUE: SpscQueue<u32, 16> = SpscQueue::new();
+    // Large items, so that taking one before it is all there would show.
+    static QUEUE: SpscQueue<[u32; 64], 2> = SpscQueue::new();
     let (mut tx, mut rx) = QUEUE.split();
     let sender = std::thread::spawn(move || {
         for i in 0..200_000 {
-            while !tx.push(i) {
+            while !tx.push([i; 64]) {
                 std::thread::yield_now();
             }
         }
@@ -230,7 +244,7 @@ fn queue_works_between_threads() {
                 None => std::thread::yield_now(),
             }
         };
-        assert_eq!(got, i);
+        assert_eq!(got, [i; 64]);
     }
     sender.join().unwrap();
 }

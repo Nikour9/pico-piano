@@ -103,6 +103,7 @@ fn nth(n: u32) -> Settings {
 fn remembers_the_newest() {
     let f = RefCell::new(FakeFlash::new());
     assert_eq!(store(&f).open(), None);
+    assert_eq!(Settings::DEFAULT, make(50, Sound::Piano)); // what a new instrument starts with
     let mut s = opened(&f);
     assert!(s.save(make(35, Sound::Prisoner)) && s.save(make(40, Sound::Theremin)));
     assert_eq!(store(&f).open(), Some(make(40, Sound::Theremin)));
@@ -223,8 +224,12 @@ fn a_full_area_refuses_until_restart() {
     assert!(n == 4096 && s.room() == 0 && f.borrow().erases() == 0);
     let mut again = store(&f);
     assert_eq!(again.open(), Some(nth(n)));
-    assert!(again.room() >= 3840 && again.save(make(3, Sound::Piano)));
-    assert_eq!(store(&f).open(), Some(make(3, Sound::Piano)));
+    assert!(again.room() >= 3840);
+    while again.save(nth(n + 1)) {
+        n += 1;
+    }
+    assert!(again.room() == 0 && !f.borrow().overwrote); // stops short of what is in use
+    assert_eq!(store(&f).open(), Some(nth(n)));
 }
 
 #[test]
@@ -252,4 +257,9 @@ fn saves_once_the_player_has_settled() {
     assert!(t.due(now));
     t.done(false);
     assert!(!t.due(now + 2_000_000) && t.stored() == piano(70));
+    t.want(piano(85), now);
+    assert!(t.due(now + 1_000_000));
+    t.done(true);
+    t.want(piano(90), now); // the next change waits its second again
+    assert!(!t.due(now + 500_000) && t.due(now + 1_000_000));
 }

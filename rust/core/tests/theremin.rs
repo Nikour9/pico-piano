@@ -95,6 +95,31 @@ fn glitches_and_edges() {
     assert!(!h.tracker.present());
 }
 
+#[test]
+fn a_hand_is_only_believed_or_lost_twice_in_a_row() {
+    let mut h = Hand::new();
+    h.see(200.0);
+    h.miss();
+    h.see(200.0);
+    assert!(!h.tracker.present());
+    h.hold(200.0, 30);
+    for _ in 0..5 {
+        h.miss();
+        h.see(200.0);
+        h.see(330.0); // wild, but never twice running
+        h.see(200.0);
+        h.see(330.0);
+        h.see(200.0);
+    }
+    assert!(h.tracker.present() && (h.mm() - 200.0).abs() < 1.0);
+    h.tracker.tick(h.now + 90_000); // late, but not yet gone
+    assert!(h.tracker.present());
+    (0..10u8).for_each(|step| h.see(200.0 + 20.0 * f64::from(step)));
+    assert!(h.tracker.speed() > 500.0);
+    h.hold(100.0, 2); // another hand, or the same after a jump: no speed yet
+    assert!(h.mm() == 100.0 && h.tracker.speed() == 0.0);
+}
+
 struct Player {
     hand: Hand,
     t: Theremin,
@@ -213,6 +238,45 @@ fn panic_waits_for_hands_off() {
 }
 
 #[test]
+fn a_panic_with_a_held_key_needs_no_hand() {
+    let mut p = Player::new();
+    p.key(60, true);
+    p.t.panic();
+    assert!(p.playing().is_empty() && p.playing().is_empty());
+    p.key(60, false);
+    p.playing();
+    p.key(62, true);
+    assert_eq!(p.playing(), [62]);
+    p.t.release_keys(); // as when another sound is chosen
+    assert!(p.playing().is_empty());
+}
+
+#[test]
+fn only_what_was_let_go_together_stays_together() {
+    let mut p = Player::new();
+    p.wait(1.0);
+    [60, 62].into_iter().for_each(|note| p.key(note, true));
+    p.key(60, false);
+    p.wait(0.02);
+    p.key(64, true); // the melody went on: 60 is over
+    p.key(62, false);
+    p.key(64, false);
+    p.key(50, false); // never pressed, e.g. held since before a panic
+    p.hand.hold(200.0, 3);
+    assert_eq!(p.playing(), [62, 64]);
+}
+
+#[test]
+fn a_hand_on_the_edge_of_the_far_zone_does_not_flicker() {
+    let mut p = Player::new();
+    for (mm, steady) in [(365.0, true), (355.0, true), (345.0, false), (355.0, false), (365.0, true)] {
+        p.hand.hold(mm, 60);
+        p.playing();
+        assert_eq!(p.t.bend().steady, steady, "at {mm} mm");
+    }
+}
+
+#[test]
 fn vibrato_only_when_still() {
     let mut p = Player::new();
     for step in 0..75 {
@@ -220,11 +284,14 @@ fn vibrato_only_when_still() {
         p.up();
         assert_eq!(p.t.bend().vibrato, 0);
     }
+    let mut depths = Vec::new();
     for _ in 0..120 {
         p.hand.see(100.0);
         p.up();
+        depths.push(p.t.bend().vibrato);
     }
     assert!(p.t.bend().vibrato > 150);
+    assert!(depths.windows(2).all(|d| d[1] - d[0] < 10)); // comes gently
 }
 
 fn run(v: &mut Rig, semitones_up: f64, vibrato: u8, blocks: usize) {
@@ -269,6 +336,19 @@ fn released_and_usb_notes_stay_put() {
     v.audio.clear();
     run(&mut v, 0.0, 0, 60);
     assert!(level(&v, 79.0) > 5.0 * level(&v, 67.0));
+}
+
+/// Not at the pitch that the hand had when it was last heard.
+#[test]
+fn a_note_after_silence_starts_where_the_hand_is() {
+    let [moved, waiting] = [12.0, 5.0].map(|before| {
+        let mut v = voice();
+        run(&mut v, before, 0, 100);
+        v.on(60);
+        run(&mut v, 5.0, 0, 100);
+        v.audio
+    });
+    assert!(moved == waiting && moved.iter().any(|&s| s != 0));
 }
 
 #[test]
@@ -330,6 +410,12 @@ fn hand_works_the_pedal() {
     assert!(!pedal.update(&h.tracker));
     h.hold(380.0, 30);
     pedal.update(&h.tracker);
+    h.hold(150.0, 30);
+    assert!(pedal.update(&h.tracker));
+    h.hold(270.0, 60);
+    assert!(pedal.update(&h.tracker));
+    pedal.lift(); // as when another sound is chosen
+    assert!(!pedal.update(&h.tracker)); // 270 mm holds it, but does not press it
     h.hold(150.0, 30);
     assert!(pedal.update(&h.tracker));
     h.tracker.tick(h.now + 150_000); // sensor lost

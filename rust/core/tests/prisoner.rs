@@ -176,6 +176,31 @@ fn everything_fades_to_true_silence() {
 }
 
 #[test]
+fn panic_does_not_wait_for_the_long_fade() {
+    let mut r = rig();
+    r.on(60);
+    r.run(0.5);
+    r.send(SynthEvent::AllOff);
+    r.run(0.5);
+    assert_eq!(r.synth.active_voices(), 0);
+}
+
+#[test]
+fn slides_come_from_the_newest_note() {
+    let mut r = rig();
+    r.on(48);
+    r.run(0.3);
+    r.on(74);
+    r.run(0.5);
+    r.audio.clear();
+    r.on(76);
+    r.run(0.1);
+    let passed = r.audio.chunks(960).map(|part| level_at(part, hz(68.0))).fold(0.0, f64::max);
+    println!("on the way from the oldest note: {passed:.0}");
+    assert!(passed < 400.0);
+}
+
+#[test]
 fn full_load_is_limited_and_smooth() {
     let mut r = Rig::new(Sound::Prisoner, 100);
     (0..16).for_each(|i| r.on(36 + i * 3));
@@ -218,4 +243,33 @@ fn room_holds_for_the_worst_pitch() {
     }
     println!("sweep: loudest {} of {}", room.loudest(), Space::SAFE);
     assert!(room.loudest() < Space::SAFE);
+}
+
+#[test]
+fn the_room_dies_out_smoothly_and_darkly() {
+    let tail = |hz: f64| {
+        let mut room = Space::new();
+        let (mut audio, mut t) = (Vec::new(), 0.0f64);
+        for block in 0..750 * 9 {
+            let input = std::array::from_fn(|_| {
+                t += hz * TAU / 48_000.0;
+                if block < 375 { (40_000.0 * t.sin()) as i32 } else { 0 }
+            });
+            let mut out = [0; 64];
+            room.process(&input, &mut out);
+            audio.extend(out);
+        }
+        assert!(room.resting());
+        audio
+    };
+    let peak = |audio: &[i32], from: f64| common::peak(&audio[(from * 48_000.0) as usize..][..4_800]);
+    let (low, high) = (tail(200.0), tail(5_000.0));
+    let last = low.iter().rposition(|&s| s != 0).unwrap();
+    println!("silent after {:.1} s, from {}", last as f64 / 48_000.0 - 0.5, common::peak(&low[last - 500..]));
+    assert!(common::peak(&low[last - 500..]) < 10); // not cut off
+    assert!(peak(&low, 1.5) > peak(&low, 0.5) / 100 && peak(&high, 1.5) < peak(&high, 0.5) / 1000);
+    // Smooth, although it works at half the sample rate.
+    let bend = low.windows(3).map(|w| (w[2] - 2 * w[1] + w[0]).abs()).max().unwrap();
+    println!("loudest {}, bends by {bend}", common::peak(&low));
+    assert!(bend < common::peak(&low) / 50);
 }

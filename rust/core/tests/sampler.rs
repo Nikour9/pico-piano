@@ -61,6 +61,9 @@ fn neighbours_are_pitched() {
     r.on(59);
     r.blocks(300);
     assert!((pitch(&r) - 200.0 * (-1.0f64 / 12.0).exp2()).abs() < 3.0);
+    // Between the recorded points it draws straight lines, not steps.
+    let bend = r.audio.windows(3).map(|w| (w[2] - 2 * w[1] + w[0]).abs()).max().unwrap();
+    assert!(bend * 5 < r.max_step(), "bends by {bend}, moves by {}", r.max_step());
 }
 
 #[test]
@@ -86,6 +89,21 @@ fn pedal_holds_and_drops() {
     r.blocks(200);
     assert_eq!(r.synth.active_voices(), 1); // the key still held keeps sounding
     r.off(62);
+    r.blocks(200);
+    assert_eq!(r.synth.active_voices(), 0);
+}
+
+#[test]
+fn key_and_pc_can_hold_the_same_note() {
+    let mut r = rig();
+    r.on(60);
+    r.blocks(20);
+    r.send(SynthEvent::NoteOn { note: 60, source: FROM_USB }); // strikes it again
+    r.blocks(20);
+    r.send(SynthEvent::NoteOff { note: 60, source: FROM_USB });
+    r.blocks(200);
+    assert_eq!(r.synth.active_voices(), 1); // the finger is still there
+    r.off(60);
     r.blocks(200);
     assert_eq!(r.synth.active_voices(), 0);
 }
@@ -158,6 +176,8 @@ fn bad_banks_are_refused() {
     assert!(SampleBank::open(words).is_some());
     assert!(SampleBank::open(&[]).is_none());
     assert!(SampleBank::open(&words[..250]).is_none());
+    let exact = words[1] as usize / 4;
+    assert!(SampleBank::open(&words[..exact]).is_some() && SampleBank::open(&words[..exact - 1]).is_none());
     for (at, bad) in [(0, u32::MAX), (1, 20), (3, 0), (3, 129)] {
         let mut copy = words.to_vec(); // e.g. erased flash
         copy[at] = bad;

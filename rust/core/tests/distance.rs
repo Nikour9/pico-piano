@@ -19,6 +19,8 @@ struct FakeSensor {
     mm: u16,
     out: Vec<u8>,
     ins: usize,
+    sent: Vec<Vec<u8>>,
+    status: u8,
 }
 
 impl FakeSensor {
@@ -52,6 +54,7 @@ impl Bus for Wire<'_> {
         s.longest = s.longest.max(out.len() + in_count);
         s.done_at = s.now + (out.len() + in_count + 1) as u32 * 90;
         s.out = out.to_vec();
+        s.sent.push(out.to_vec());
         s.ins = in_count;
     }
     fn poll(&mut self, input: &mut [u8; MAX_TRANSFER]) -> BusState {
@@ -70,7 +73,7 @@ impl Bus for Wire<'_> {
         if s.measuring && !s.quiet && s.now >= s.next_result {
             s.next_result = s.now + 20_000;
             s.regs[0][0x13] = 4;
-            s.regs[0][0x14] = 11 << 3;
+            s.regs[0][0x14] = s.status << 3;
             s.regs[0][0x1E..0x20].copy_from_slice(&s.mm.to_be_bytes());
         }
         let out = std::mem::take(&mut s.out);
@@ -109,7 +112,10 @@ impl Rig<'static> {
             mm: 250,
             out: Vec::new(),
             ins: 0,
+            sent: Vec::new(),
+            status: 11,
         })));
+        sensor.borrow_mut().regs[1][0x91] = 0x3C; // each sensor has its own value here
         let driver = Box::leak(Box::new(Vl53l0x::new(Wire(sensor))));
         Self { sensor, driver, script: Box::pin(driver.script()), readings: 0, last: Default::default() }
     }
@@ -184,15 +190,41 @@ fn starts_late() {
 fn one_bad_transfer_is_only_a_hiccup() {
     let mut r = Rig::new();
     r.run(0.5);
-    r.sensor.borrow_mut().plugged = false;
-    for _ in 0..10_000 {
-        if r.driver.errors() == 0 {
+    for hiccup in 1..=10 {
+        r.sensor.borrow_mut().plugged = false;
+        while r.driver.errors() < hiccup {
             r.run(0.00005);
         }
+        r.sensor.borrow_mut().plugged = true;
+        r.run(0.1);
     }
-    r.sensor.borrow_mut().plugged = true;
+    assert!(r.driver.errors() == 10 && r.driver.restarts() == 0 && r.driver.ready());
+}
+
+/// The set-up is a recipe by the sensor's maker that nobody can check by reading. This is the conversation
+/// that works on the real sensor. If you change it on purpose, try it there and then put in the new sum.
+#[test]
+fn set_up_is_the_one_tried_on_the_real_sensor() {
+    let mut r = Rig::new();
+    while !r.sensor.borrow().measuring {
+        r.run(0.0001);
+    }
+    let sent = std::mem::take(&mut r.sensor.borrow_mut().sent);
+    let sum = sent
+        .iter()
+        .flatten()
+        .fold(0u32, |sum, &b| sum.rotate_left(5) ^ u32::from(b).wrapping_mul(0x9E37_79B9));
+    assert_eq!((sent.len(), sum), (156, 0xEB38_04DC));
+}
+
+#[test]
+fn a_reading_without_a_target_is_marked() {
+    let mut r = Rig::new();
     r.run(0.5);
-    assert!(r.driver.errors() > 0 && r.driver.restarts() == 0 && r.driver.ready());
+    r.sensor.borrow_mut().status = 6; // "no target", with a distance all the same
+    r.sensor.borrow_mut().regs[0][0x1A..0x1C].copy_from_slice(&300u16.to_be_bytes());
+    r.run(0.1);
+    assert_eq!((r.last.valid, r.last.status, r.last.signal), (false, 6, 300));
 }
 
 /// The wires fail for a moment, but not the power: whatever was switched over in the sensor stays so.
