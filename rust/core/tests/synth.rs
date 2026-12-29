@@ -168,6 +168,23 @@ fn the_pc_lets_go_only_of_its_own_notes() {
     assert_eq!(r.synth.active_voices(), 0);
 }
 
+/// Loud chords beat. The limiter must neither cut the peaks off nor pump along with them.
+#[test]
+fn loud_chords_stay_clean() {
+    for (sound, notes) in [
+        (Sound::Organ, &[48, 52, 55, 60, 64, 67][..]),
+        (Sound::Theremin, &[60, 64, 67, 72]),
+        (Sound::Prisoner, &[60, 64, 67, 72, 76, 79]),
+    ] {
+        let mut r = Rig::new(sound, 100);
+        notes.iter().for_each(|&note| r.on(note));
+        r.run(6.0);
+        let cut = r.audio.iter().filter(|s| s.abs() >= Synth::CEILING).count();
+        println!("{sound:?}: {cut} samples cut off");
+        assert!(cut < 20);
+    }
+}
+
 #[test]
 fn volume_glides() {
     let mut r = rig();

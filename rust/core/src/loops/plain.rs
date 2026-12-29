@@ -113,9 +113,9 @@ pub fn filter(run: &mut FilterRun, bus: &mut Bus) {
 
 #[inline(never)]
 pub fn limit(run: &LimitRun, bus: &Bus, out: &mut [i16; BLOCK_FRAMES]) {
-    let LimitRun { mut gain, slope } = *run;
+    let LimitRun { mut gain, slope, lowest } = *run;
     for (o, s) in zip(out, bus) {
-        gain += slope;
+        gain = (gain + slope).max(lowest);
         let y = (*s * (gain >> 12)) >> 12;
         *o = y.clamp(-Synth::CEILING, Synth::CEILING) as i16;
     }

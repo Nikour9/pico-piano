@@ -98,4 +98,6 @@ pub struct FilterRun {
 pub struct LimitRun {
     pub gain: i32, // Q24
     pub slope: i32,
+    /// The gain falls no further than this.
+    pub lowest: i32,
 }

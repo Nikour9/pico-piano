@@ -653,25 +653,35 @@ impl<'a> Synth<'a> {
         [self.high_pass_1, self.high_pass_2] = run.low;
         let peak = run.highest.max(-run.lowest);
 
-        // Gain drops within one block, holds for longer than one cycle of the lowest note so it cannot
-        // follow the waveform itself, then recovers over about 0.2 s. The clamp only catches the first
-        // moments of a sudden peak.
+        // The gain holds for longer than one cycle of the lowest note, so it cannot follow the waveform
+        // itself, and then recovers. A held chord also beats: its peaks return a few times a second, and a
+        // gain that comes up between them would growl. The piano only ever fades, so there it may follow.
         const UNITY: i32 = 1 << 12;
-        const RECOVERY: i32 = 27;
-        const HOLD_BLOCKS: u8 = 30; // 40 ms
+        let (hold_blocks, recovery) = if self.reads_samples() { (30, 27) } else { (240, 9) }; // 40 or 320 ms
+        let before = self.limiter_gain;
         let wanted = if peak > Self::CEILING { Self::CEILING * UNITY / peak } else { UNITY };
-        let mut next = self.limiter_gain;
-        if wanted <= self.limiter_gain {
+        let mut next = before;
+        if wanted <= before {
             next = wanted;
-            self.limiter_hold = HOLD_BLOCKS;
+            self.limiter_hold = hold_blocks;
         } else if self.limiter_hold > 0 {
             self.limiter_hold -= 1;
         } else {
-            next = wanted.min(self.limiter_gain + RECOVERY);
+            next = wanted.min(before + recovery);
         }
-        let run =
-            LimitRun { gain: self.limiter_gain << 12, slope: ((next - self.limiter_gain) << 12) / FRAMES };
-        loops::limit(&run, bus, out);
+        // It drops within the block, and faster if a sudden peak comes early in it.
+        const PART: usize = 8;
+        let mut slope = ((next - before) << 12) / FRAMES;
+        if next < before {
+            for (i, part) in (0..).zip(bus.as_chunks::<PART>().0) {
+                let peak = part.iter().fold(0, |peak, s| s.abs().max(peak));
+                if (peak >> 2) * (before >> 2) >> 8 > Self::CEILING {
+                    let fits = Self::CEILING * UNITY / peak;
+                    slope = slope.min(((fits - before) << 12) / (PART as i32 * i + 1));
+                }
+            }
+        }
+        loops::limit(&LimitRun { gain: before << 12, slope, lowest: next.min(before) << 12 }, bus, out);
         self.limiter_gain = next;
     }
 
