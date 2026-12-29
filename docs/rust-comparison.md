@@ -4,8 +4,7 @@ The firmware exists twice: the original in C++ and a full port in [`rust/`](../r
 
 **In short:** they sound the same, sample for sample, and behave the same to the player. The Rust version fixes a
 few faults and is safer to change. The C++ version uses less of the audio core for three of the four sounds, is a
-quarter smaller, and has been played on the real instrument. **The Rust version has so far only run on an emulated
-board.**
+quarter smaller, and has been played for longer.
 
 ## Sound and behaviour
 
@@ -20,8 +19,20 @@ board.**
 
 The comparison of the finished firmwares used a made-up piano bank, because the real one is not in the repository.
 
-## Figures
-Both were measured on the emulated board, so compare the columns with each other, not with the README's figures.
+## On the real board
+The Rust version passes all 15 checks of `midi_check.ps1` and all 10 of `settings_check.ps1`, as the C++ version does.
+
+| Busiest block, 16 notes started at once | C++ | Rust |
+|---|---|---|
+| Prisoner | 75% | 75% |
+| Piano | 33% | 42% |
+| Theremin | 27% | 34% |
+| Organ | 26% | 33% |
+| Missed blocks | 0 | 0 |
+| Pause for saving settings | 0.2 ms | 0.2 ms |
+| Sound back after a hang of either core | 1.3 s | 1.3 s |
+
+## Figures from the emulated board
 
 | | C++ | Rust |
 |---|---|---|
@@ -52,7 +63,7 @@ It costs nothing audible, as the deadline is 100% and the heaviest case is level
 - It builds with one tool, without the Pico SDK or an Arm toolchain.
 
 ## What the C++ version does better
-- It has been tested by hand and ear on the real board.
+- It has been played by hand on the real board for longer.
 - It needs less of the audio core for Organ, Piano and Theremin, and is smaller.
 - It rests on Raspberry Pi's own SDK and on TinyUSB, which far more people use than the Rust equivalents.
 
@@ -67,14 +78,5 @@ If a data wire to the distance sensor drops out for a moment during its set-up, 
 can fail to find it again until the power is cut. Unplugging the whole sensor is fine. Everything else keeps playing.
 
 ## Still to be checked on the real board
-The emulator cannot judge exact timing, the clocks and voltage, the wiring, or Windows' own USB driver. After flashing the
-Rust version, run:
-
-```powershell
-scripts\midi_check.ps1
-scripts\settings_check.ps1
-scripts\serial.ps1 -Send l
-scripts\serial.ps1 -Send i
-```
-
-Then play all four sounds, with and without a hand over the sensor. To go back, run `scripts\flash.ps1`.
+The real keys, the button, a moving hand, unplugging the sensor while playing, and a run of several hours. To go back to
+the C++ version, run `scripts\flash.ps1`.
