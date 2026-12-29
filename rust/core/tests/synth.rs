@@ -200,30 +200,38 @@ fn only_the_piano_has_a_pedal() {
 }
 
 /// With all voices in use a new note takes the quietest one that is ending, or else the oldest.
+/// Only low notes are looked at: overtones of the others lie above them.
 #[test]
 fn stealing_takes_what_is_missed_least() {
-    let mut r = Rig::new(Sound::Theremin, 50);
-    (0..16).for_each(|i| r.on(36 + i * 3));
-    r.run(0.3);
-    r.off(81);
-    r.run(0.05);
-    r.off(78);
-    r.on(85); // takes the place of 81, which has faded further
-    r.audio.clear();
-    r.run(0.1);
-    println!("78 still sounds at {:.0}", r.level_at(hz(78.0)));
-    assert!(r.level_at(hz(78.0)) > 100.0);
+    let full = || {
+        let mut r = Rig::new(Sound::Theremin, 20); // below the limiter
+        [36, 40, 44].into_iter().chain(60..57 + VOICE_COUNT as u8).for_each(|note| r.on(note));
+        r
+    };
+    let levels = |r: &mut Rig, notes: [u8; 3], seconds| {
+        r.audio.clear();
+        r.run(seconds);
+        notes.map(|note| r.level_at(hz(f64::from(note))) as i32)
+    };
 
-    let mut r = Rig::new(Sound::Theremin, 50);
-    (0..16).for_each(|i| r.on(36 + i * 3));
+    let mut r = full();
+    r.run(0.3);
+    r.off(40);
+    r.run(0.05);
+    r.off(44);
+    r.on(59); // takes the place of 40, which has faded further
+    let left = levels(&mut r, [36, 40, 44], 0.2);
+    println!("{left:?}");
+    assert!(left[0] > 100 && left[1] < 10 && left[2] > 50);
+
+    let mut r = full();
     r.off(36);
     r.run(1.0);
-    r.on(37); // the newest, in the first voice
+    r.on(38); // the newest, in the first voice
     r.run(0.3);
-    r.on(82); // takes the place of 39, now the oldest
+    r.on(59); // takes the place of 40, now the oldest
     r.run(0.3);
-    r.audio.clear();
-    r.run(0.5);
-    let left = [37, 39, 42].map(|note| r.level_at(hz(f64::from(note))) > 100.0);
-    assert_eq!(left, [true, false, true]);
+    let left = levels(&mut r, [38, 40, 44], 0.5);
+    println!("{left:?}");
+    assert!(left[0] > 100 && left[1] < 10 && left[2] > 100);
 }

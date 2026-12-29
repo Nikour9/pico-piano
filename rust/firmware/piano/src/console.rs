@@ -173,7 +173,7 @@ impl Console {
 
 fn set_load(piano: &mut Piano, on: bool) {
     for i in 0..VOICE_COUNT as u8 {
-        piano.note(36 + i * 3, on, FROM_TEST, 0);
+        piano.note(36 + i * 2, on, FROM_TEST, 0);
     }
 }
 

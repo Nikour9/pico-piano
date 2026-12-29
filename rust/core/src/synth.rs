@@ -14,7 +14,7 @@ use crate::theremin::Bend;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const BLOCK_FRAMES: usize = 64;
-pub const VOICE_COUNT: usize = 16;
+pub const VOICE_COUNT: usize = 32;
 pub const DEFAULT_VOLUME: u8 = 50;
 
 /// Who is holding a note. A note sounds until every holder has let go.
@@ -217,6 +217,7 @@ struct Voice {
     zone: Option<&'static SampleZone>,
     position: u32, // whole frames into the recording
     last: i32,     // latest output, to hide an abrupt end
+    loud: i32,     // follows the peaks of `last`, to find the voice that is missed least
     level: i32,    // Q24
     bend: i32,     // semitones, Q16
     glide_1: i32,  // what is left of the slide from the last note, Q16
@@ -240,6 +241,7 @@ const IDLE: Voice = Voice {
     zone: None,
     position: 0,
     last: 0,
+    loud: 0,
     level: 0,
     bend: 0,
     glide_1: 0,
@@ -528,6 +530,7 @@ impl<'a> Synth<'a> {
         }
         v.note = note;
         v.holders = source;
+        v.loud = patch.gain; // until it has been heard
     }
 
     fn note_off(&mut self, note: u8, source: u8) {
@@ -568,32 +571,33 @@ impl<'a> Synth<'a> {
         }
     }
 
-    /// Free voice, else the quietest released one, else the oldest that only the pedal holds, else the
-    /// oldest under a finger.
+    /// A free voice, else the one whose end is heard least. Notes under a finger go last.
     #[inline(never)]
     fn pick_voice(&self) -> usize {
         // A free voice is the usual case, and quick to find.
         if let Some(free) = self.voices.iter().position(|v| v.stage == Stage::Idle) {
             return free;
         }
-        // Each candidate with its level or age.
-        let mut quietest: Option<(usize, i32)> = None;
-        let mut pedalled: Option<(usize, u32)> = None;
-        let mut oldest = (0, 0);
+        // The bass carries what is above it, and a pedal should not lose it.
+        let ringing = |v: &&Voice| v.stage != Stage::Release;
+        let lowest = self.voices.iter().filter(ringing).map(|v| v.note).min();
+        const UNDER_A_FINGER: i32 = 1 << 24;
+        let (mut least, mut picked, mut picked_age) = (i32::MAX, 0, 0);
         for (i, v) in self.voices.iter().enumerate() {
+            let missed = if v.stage == Stage::Release {
+                v.loud.min(mul_q15(v.level, v.patch.gain)) / 4 // ends soon anyway
+            } else {
+                let held = if v.holders == 0 { 0 } else { UNDER_A_FINGER };
+                // Steady sounds are equally loud: there the oldest goes.
+                let loud = if v.zone.is_none() { 0 } else { v.loud };
+                held + if Some(v.note) == lowest { loud * 2 } else { loud }
+            };
             let age = self.next_age.wrapping_sub(v.age);
-            if v.stage == Stage::Release {
-                if quietest.is_none_or(|(_, level)| v.level < level) {
-                    quietest = Some((i, v.level));
-                }
-            } else if v.holders == 0 && pedalled.is_none_or(|(_, most)| age > most) {
-                pedalled = Some((i, age));
-            }
-            if age > oldest.1 {
-                oldest = (i, age);
+            if missed < least || missed == least && age > picked_age {
+                (least, picked, picked_age) = (missed, i, age);
             }
         }
-        quietest.map(|(i, _)| i).or(pedalled.map(|(i, _)| i)).unwrap_or(oldest.0)
+        picked
     }
 
     /// The sensor reports about 60 times a second. Two smoothing stages of 9 ms, and a straight glide
@@ -693,6 +697,7 @@ impl<'a> Synth<'a> {
                 &mut dry
             };
             render_voice(v, bus, &hand, self.piano_bank.as_ref());
+            v.loud = v.last.abs().max(v.loud - (v.loud >> 7));
         }
         for (d, l) in zip(&mut dry, &lead) {
             *d += l;

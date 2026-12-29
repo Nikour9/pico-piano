@@ -190,6 +190,28 @@ fn bad_banks_are_refused() {
 }
 
 /// Zones that point outside the bank fall silent. They cannot make the synth read other memory.
+/// A bass note, and then more notes than there are voices, all under one pedal.
+#[test]
+fn the_pedal_keeps_the_bass() {
+    let mut r = rig();
+    r.send(SynthEvent::Pedal(true));
+    let mut tap = |r: &mut Rig, note: u8| {
+        r.on(note);
+        r.blocks(20);
+        r.off(note);
+        r.blocks(20);
+    };
+    tap(&mut r, 36);
+    r.audio.clear();
+    r.run(0.2);
+    let before = r.level_at(50.0); // the recording is 200 Hz at note 60
+    (37..85).for_each(|note| tap(&mut r, note));
+    r.audio.clear();
+    r.run(0.2);
+    println!("bass {before:.0}, later {:.0}", r.level_at(50.0));
+    assert!(before > 500.0 && r.level_at(50.0) > before / 5.0); // it fades by itself too
+}
+
 #[test]
 fn a_note_that_ends_at_once_is_still_struck() {
     let mut r = rig();
