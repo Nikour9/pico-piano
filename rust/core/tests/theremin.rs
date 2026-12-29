@@ -330,6 +330,19 @@ fn released_and_usb_notes_stay_put() {
     assert!(level(&v, 79.0) > 5.0 * level(&v, 67.0));
 }
 
+/// Not at the pitch that the hand had when it was last heard.
+#[test]
+fn a_note_after_silence_starts_where_the_hand_is() {
+    let [moved, waiting] = [12.0, 5.0].map(|before| {
+        let mut v = voice();
+        run(&mut v, before, 0, 100);
+        v.on(60);
+        run(&mut v, 5.0, 0, 100);
+        v.audio
+    });
+    assert!(moved == waiting && moved.iter().any(|&s| s != 0));
+}
+
 #[test]
 fn slides_and_edges_are_clean() {
     let mut steady = voice();

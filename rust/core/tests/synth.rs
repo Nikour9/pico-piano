@@ -47,6 +47,8 @@ fn note_starts_and_stops_without_clicks() {
     r.off(60);
     r.run(0.4);
     assert_eq!(r.synth.active_voices(), 0);
+    let last = r.audio.iter().rposition(|&s| s != 0).unwrap();
+    assert!(common::peak(&r.audio[last - 100..]) < 5); // faded, not cut off
 }
 
 #[test]
@@ -132,4 +134,61 @@ fn volume_zero_is_silent() {
     r.on(60);
     r.run(0.2);
     assert_eq!(r.peak(), 0);
+}
+
+#[test]
+fn volume_glides() {
+    let mut r = rig();
+    r.on(60);
+    r.run(0.5);
+    let before = r.peak();
+    r.audio.clear();
+    r.send(SynthEvent::Volume(0));
+    r.run(0.02);
+    assert!(r.peak() > before / 2);
+    r.run(0.2);
+    r.audio.clear();
+    r.run(0.1);
+    assert_eq!(r.peak(), 0);
+}
+
+#[test]
+fn only_the_piano_has_a_pedal() {
+    for sound in [Sound::Organ, Sound::Theremin] {
+        let mut r = Rig::new(sound, 50);
+        r.send(SynthEvent::Pedal(true));
+        r.on(60);
+        r.run(0.1);
+        r.off(60);
+        r.run(1.0);
+        assert_eq!(r.synth.active_voices(), 0);
+    }
+}
+
+/// With all voices in use a new note takes the quietest one that is ending, or else the oldest.
+#[test]
+fn stealing_takes_what_is_missed_least() {
+    let mut r = Rig::new(Sound::Theremin, 50);
+    (0..16).for_each(|i| r.on(36 + i * 3));
+    r.run(0.3);
+    r.off(81);
+    r.run(0.15);
+    r.off(36);
+    r.on(82); // takes the place of 81, which has faded further
+    r.audio.clear();
+    r.run(0.1);
+    assert!(r.level_at(hz(36.0)) > 100.0, "{}", r.level_at(hz(36.0)));
+
+    let mut r = Rig::new(Sound::Theremin, 50);
+    (0..16).for_each(|i| r.on(36 + i * 3));
+    r.off(36);
+    r.run(1.0);
+    r.on(37); // the newest, in the first voice
+    r.run(0.3);
+    r.on(82); // takes the place of 39, now the oldest
+    r.run(0.3);
+    r.audio.clear();
+    r.run(0.5);
+    let left = [37, 39, 42].map(|note| r.level_at(hz(f64::from(note))) > 100.0);
+    assert_eq!(left, [true, false, true]);
 }

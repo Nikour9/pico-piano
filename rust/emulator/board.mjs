@@ -236,6 +236,11 @@ class UsbHost {
     await this.terminal(true);
     this.ready = true;
   }
+  // The PC goes to sleep: no more marks, and the device is told. Later it wakes up and goes on as before.
+  sleep(on) {
+    const [event, status] = on ? [1 << 14, 1 << 4] : [1 << 15, 1 << 11];
+    this.asleep = on; this.usb.sieStatus |= status; this.usb.intRaw |= event; this.usb.checkInterrupts(); this.board.rouse();
+  }
   // A new request from the PC: both ends start numbering again.
   clearHalt(address) { return this.control(2, 1, 0, address, 0); }
   terminal(open) { return this.control(0x21, 0x22, open ? 3 : 0, 0, 0); }
@@ -322,7 +327,10 @@ export class Board {
         // The wires of the keybed are long: a new level can be read only after a moment.
         const before = this.pins(), was = share.gpioOutputEnable;
         if (o === 0x24) share.gpioOutputEnable |= v; else if (o === 0x28) share.gpioOutputEnable &= ~v; else shareWrite(o, v);
-        if (share.gpioOutputEnable & ~was & 1 << SCL && this.sensor.holding && !(share.gpioValue >> SCL & 1)) this.sensor.holding--;
+        // A clock pulse for the sensor, if it is long enough.
+        const clock = (share.gpioOutputEnable ^ was) & 1 << SCL;
+        if (clock && share.gpioOutputEnable & clock) this.clockedAt = this.micros;
+        else if (clock && this.sensor.holding && this.micros - this.clockedAt > 1.3) this.sensor.holding--;
         this.before = before; this.movedAt = this.micros;
         return;
       }
@@ -355,7 +363,7 @@ export class Board {
         if (!this.xipOff) this.problem('erase while flash is mapped');
         const offset = r[0], size = r[1];
         if (offset % 4096 || size % 4096 || offset + size > FLASH_BYTES) this.problem(`bad erase ${offset.toString(16)}+${size}`);
-        this.flash.fill(0xff, offset, offset + size); this.flashLog.push(['erase', offset, size]);
+        this.flash.fill(0xff, offset, offset + size); this.flashLog.push(['erase', offset, size, this.micros]);
         return (size / 4096) * 45_000;
       }],
       [at('RP'), (r) => {
@@ -363,7 +371,7 @@ export class Board {
         const [offset, from, size] = r;
         if (offset % 256 || size % 256) this.problem(`bad program ${offset.toString(16)}+${size}`);
         for (let i = 0; i < size; i++) this.flash[offset + i] &= rp.readUint8(from + i);
-        this.flashLog.push(['program', offset, size]);
+        this.flashLog.push(['program', offset, size, this.micros]);
         return (size / 256) * 400;
       }],
       [at('UB'), () => { this.bootloader = true; }],
@@ -398,7 +406,10 @@ export class Board {
     const dog = rp.peripherals[0x40058];
     const dogWrite = dog.writeUint32.bind(dog);
     dog.writeUint32 = (o, v) => { dogWrite(o, v); if (o === 4) this.turned(); };
-    dog.onWatchdogTrigger = () => { this.reason = dog.reason; this.wantReset = true; dog.alarm.enable = dog.timer.enable = false; };
+    dog.onWatchdogTrigger = () => {
+      if (rp.peripherals[0x40010].wdsel !== 0x1fffc) this.problem('the watchdog would not restart everything but the oscillators');
+      this.reason = dog.reason; this.wantReset = true; dog.alarm.enable = dog.timer.enable = false;
+    };
 
     // Core 1 waits in the boot ROM. Core 0 runs the boot stage from the image, as the ROM would.
     for (const [id, c] of this.cores.entries()) Object.assign(c, { id, t: 0, steps: 0, turn: 0, turnAt: 0, dozing: false, napUntil: 0, inside: 0, calls: Array(9).fill(0), VTOR: 0, SP: this.rom[0], busyUntil: null, guardFrom: 0, guardEnd: 0 });

@@ -69,6 +69,7 @@ const parts = {
     same('still talks after the PC restarts the numbering', await b.ask('v42'), 'volume 42\n');
     u.midi = []; await b.ask('k60', 230); same('and still plays', midi(b), '90 60 100, 80 60 0');
     await answer(b, u.control(0, 9, 1, 0, 0)); same('and after it is set up again', await b.ask('v43'), 'volume 43\n');
+    u.sleep(true); await b.go(20); u.sleep(false); await b.go(5); same('and after the PC has slept', await b.ask('v45'), 'volume 45\n');
     const resets = u.resets; b.rp.usbCtrl.resetDevice(); await b.until(() => u.resets > resets); await b.until(() => u.ready);
     same('and after a bus reset', await b.ask('v44'), 'volume 44\n');
     same('names are the same', text(3), 'DEADBEEF01020304');
@@ -79,7 +80,7 @@ const parts = {
     b.usb.lineCoding(1200); await b.go(30);
     check('opening the port at 1200 baud starts the bootloader', b.bootloader);
     b = await start(); b.usb.send('B\n'); await b.go(10);
-    check('so does the command', b.bootloader);
+    check('so does the command, with the watchdog off', b.bootloader && !b.rp.peripherals[0x40058].enable);
     clean(b);
   },
   async flood() {
@@ -139,6 +140,10 @@ const parts = {
     same('theremin: hand halfway raises the last note half an octave', midi(b), `${range}, E0 127 95, 90 60 100, 80 60 0`);
     await b.ask('k65', 250);
     same('theremin: a key alone plays its own note', midi(b), `${range}, E0 0 64, 90 65 100, 80 65 0`);
+    await select(b, 'prisoner'); b.key(24, true); await b.ask('x210', 300); midi(b); await b.ask('s', 100);
+    same('prisoner: another sound ends the note and the bend', midi(b), '80 60 0, E0 0 64');
+    await select(b, 'theremin'); await b.go(900); midi(b); await b.go(50);
+    same('theremin: a key held since then does not start by itself', midi(b), ''); b.key(24, false);
     clean(b);
   },
   async midi4() {
@@ -222,6 +227,12 @@ const parts = {
     let s = await state(b); same('a save waits while the piano rings', `${s.state} ${s.saves} ${s.voices}`, 'waiting 0 4');
     await b.ask('h0', 700); s = await state(b);
     same('and is done once it is quiet', `${s.state} ${s.kept} ${s.saves} ${s.missed}`, 'ok 15/piano 1 0');
+    // Twice more, the second time with a note that the audio core learns of only after the save is due.
+    let from, wait;
+    const again = async (volume) => { await b.ask(`v${volume}`); from = b.micros; b.usb.send('m\n'); };
+    await again(16); await b.until(() => b.flashLog.length === 2); wait = b.flashLog[1][3] - from;
+    await again(17); await b.go((wait - 700) / 1000); b.usb.play(0x90, 60, 100); await b.go(20); b.usb.play(0x80, 60, 0); await b.go(700);
+    s = await state(b); same('and later ones too, even as a note begins', `${s.state} ${s.kept} ${s.saves} ${s.missed}`, 'ok 17/piano 3 0');
     clean(b);
   },
   async hang1() {
@@ -252,7 +263,8 @@ const parts = {
     b.sensor.jammed = false; await b.go(700); same('works again', (await state(b)).sensor, 'ok');
     // Cut off in the middle of a byte it holds the data wire, until it has been clocked to the end of it.
     b.sensor.holding = 9; await b.go(900); same('works again after being cut off', `${(await state(b)).sensor} ${b.sensor.holding}`, 'ok 0');
-    await worst('gone quiet', async () => { b.sensor.quiet = true; await b.go(400); });
+    b.sensor.hand = 200; await b.go(150); s = await state(b); check('sees a hand', Math.abs(s.at - 200) < 3, s);
+    s = await worst('gone quiet', async () => { b.sensor.quiet = true; await b.go(400); }); same('and the hand is gone too', s.at, -1);
     b.sensor.quiet = false; await b.go(700); same('works again', (await state(b)).sensor, 'ok');
     clean(b);
   },
@@ -277,6 +289,21 @@ const parts = {
     same('keys are read even while the flash is being erased', s.presses, 1);
     await b.ask('v33'); await b.ask('m', 1100); s = await state(b);
     same('and then settings can be saved', `${s.state} ${s.kept} ${s.room}`, 'ok 33/organ 4095');
+    clean(b);
+  },
+  async sound() {
+    // A held note is a smooth line. Blocks that are mixed up, late or overwritten while they play are not.
+    const b = await start(), smooth = async (name) => {
+      b.audio = []; b.record = true; await b.go(150); b.record = false;
+      const a = b.audio, bends = a.slice(2).map((x, i) => Math.abs(x - 2 * a[i + 1] + a[i])), peak = Math.max(...a);
+      check(name, peak > 1000 && Math.max(...bends) < peak / 50, [peak, Math.max(...bends)]);
+    };
+    await select(b, 'theremin'); await b.go(900); b.key(24, true); await b.go(300);
+    await smooth('a held note is smooth');
+    same('and in time', (await state(b)).missed, 0);
+    b.cores[1].t += 3 * 192_000; await b.go(20); // core 1 loses 3 ms
+    check('a late block is counted', (await state(b)).missed > 0);
+    await smooth('and the sound finds back into step'); b.underruns = 0;
     clean(b);
   },
   async load() {
