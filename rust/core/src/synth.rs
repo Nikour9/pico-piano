@@ -3,9 +3,13 @@
 use core::iter::zip;
 use core::ptr;
 
+use crate::loops::{
+    self, Bus, ChorusRun, DELAY_SIZE, FilterRun, LimitRun, MAX_SAMPLE_STEP, PartialsRun, SampleRun, TableRun,
+    WINDOW, Wave,
+};
 use crate::sample_bank::{LOOP_OVERRUN, SampleBank, SampleZone};
 use crate::space::Space;
-use crate::tables::{self, NOTE_STEP, SINE, TABLE_BITS, TABLE_PEAK, Table};
+use crate::tables::{self, NOTE_STEP, SINE, TABLE_BITS, TABLE_PEAK};
 use crate::theremin::Bend;
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -86,9 +90,26 @@ const fn slow_step(hz: f32) -> u32 {
     (hz * 4_294_967_296.0 / BLOCKS_PER_SECOND) as u32
 }
 
+/// `a * q15 >> 15`, for factors up to 1.0. A product of 64 bits would take this processor 40 cycles.
+/// With `a` split into 32768 * high + low, high * q15 needs no rounding, so only the low part is rounded.
 #[inline]
 fn mul_q15(a: i32, q15: i32) -> i32 {
-    ((i64::from(a) * i64::from(q15)) >> 15) as i32
+    (a >> 15) * q15 + (((a & 0x7FFF) * q15) >> 15)
+}
+
+/// `(a << 16) / b` for two of `NOTE_STEP`. Bit by bit, because a division of 64 bits takes this processor
+/// three times as long. Nothing overflows: notes stay below 2^31.
+fn ratio_q16(a: u32, b: u32) -> u32 {
+    let (mut ratio, mut rest) = (a / b, a % b);
+    for _ in 0..16 {
+        ratio <<= 1;
+        rest <<= 1;
+        if rest >= b {
+            rest -= b;
+            ratio |= 1;
+        }
+    }
+    ratio
 }
 
 /// Square-law volume, 0..100 to Q24. Full volume is a gain of 2, which puts one organ note about 8 dB
@@ -102,7 +123,7 @@ const fn volume_gain(percent: u8) -> i32 {
 /// Q24; coefficients are Q15 multipliers applied once per block.
 struct Patch {
     /// `None` for a sampled sound.
-    table: Option<&'static Table>,
+    table: Option<&'static Wave>,
     /// The table holds 2^n periods of the note.
     cycles_log2: u8,
     chorus: bool,
@@ -136,7 +157,7 @@ const PLAIN: Patch = Patch {
     damp: 0,
 };
 static ORGAN: Patch = Patch {
-    table: Some(&tables::ORGAN),
+    table: Some(&loops::ORGAN),
     cycles_log2: 1,
     chorus: true,
     gain: 9_000,
@@ -145,7 +166,7 @@ static ORGAN: Patch = Patch {
     ..PLAIN
 };
 static THEREMIN: Patch = Patch {
-    table: Some(&tables::THEREMIN),
+    table: Some(&loops::THEREMIN),
     hand: true,
     gain: 9_000,
     attack_step: attack_step(0.04),
@@ -156,7 +177,7 @@ static THEREMIN: Patch = Patch {
 /// level for as long as it is held. The recording fades by 14 dB a second; this fades twice as fast,
 /// which suits the instrument better.
 static PRISONER: Patch = Patch {
-    table: Some(&SINE),
+    table: Some(&loops::SINE),
     hand: true,
     lead: true,
     gain: 9_200,
@@ -168,7 +189,7 @@ static PRISONER: Patch = Patch {
     ..PLAIN
 };
 static CHIME: Patch = Patch {
-    table: Some(&SINE),
+    table: Some(&loops::SINE),
     gain: 12_000,
     attack_step: attack_step(0.004),
     decay: fall_coefficient(0.5),
@@ -178,8 +199,6 @@ static CHIME: Patch = Patch {
 };
 /// The recording carries its own attack and decay; the envelope only adds the damper.
 static PIANO: Patch = Patch { pedal: true, gain: 10_000, ..PLAIN };
-
-type Bus = [i32; BLOCK_FRAMES];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -275,8 +294,6 @@ impl Slide {
     }
 }
 
-const DELAY_SIZE: usize = 256;
-
 pub struct Synth<'a> {
     space: &'a mut Space,
     piano_bank: Option<SampleBank>,
@@ -309,11 +326,11 @@ pub struct Synth<'a> {
     limiter_hold: u8,
 }
 
-// `inline(never)` below keeps the hot loops in functions of their own. Merged into one, they run out of
-// registers and every pass goes through the stack.
 impl<'a> Synth<'a> {
     /// Loudest sample the limiter lets through: 3 dB below full scale, to spare the original 1-2 W speaker.
     pub const CEILING: i32 = 23_000;
+    /// Far above any normal mix. It only rules out overflow.
+    pub const MIX_LIMIT: i32 = 260_000;
 
     /// `space` is most of the memory the synth needs, so it comes from outside.
     pub const fn new(space: &'a mut Space) -> Self {
@@ -484,15 +501,13 @@ impl<'a> Synth<'a> {
             v.step = NOTE_STEP[usize::from(note)] >> patch.cycles_log2;
         } else {
             let Some(zone) = self.piano_bank.as_ref().and_then(|bank| bank.zone_for(note)) else { return };
-            // Ratio of two note frequencies in Q16. One division: they are slow at this width.
-            let root = u64::from(NOTE_STEP[usize::from(zone.root_note & 0x7F)]);
-            let step = (u64::from(NOTE_STEP[usize::from(note)]) << 16)
-                / (root * u64::from(zone.rate_divider.max(1)));
+            let root = NOTE_STEP[usize::from(zone.root_note & 0x7F)];
+            let step = ratio_q16(NOTE_STEP[usize::from(note)], root) / u32::from(zone.rate_divider.max(1));
             if step > MAX_SAMPLE_STEP {
                 return;
             }
             v.zone = Some(zone);
-            v.step = step as u32;
+            v.step = step;
         }
         v.patch = patch;
         v.age = self.next_age;
@@ -595,8 +610,7 @@ impl<'a> Synth<'a> {
     }
 
     /// Organ chorus: the dry sound plus a copy whose delay sways by a quarter millisecond.
-    #[inline(never)]
-    fn apply_chorus(&mut self, bus: &mut Bus) {
+    fn apply_chorus(&mut self, input: &Bus, mix: &mut Bus) {
         const CENTRE: i32 = 72 << 16;
         const DEPTH: i32 = 12;
         self.lfo_phase = self.lfo_phase.wrapping_add(const { slow_step(6.4) });
@@ -605,50 +619,30 @@ impl<'a> Synth<'a> {
         if self.delay_time == 0 {
             self.delay_time = target;
         }
-        let slope = (target - self.delay_time) / FRAMES;
-
-        let mut time = self.delay_time;
-        let mut pos = self.delay_pos;
-        for s in bus {
-            self.delay[pos as usize % DELAY_SIZE] = *s;
-            let whole = (time >> 16) as u32;
-            let frac = time >> 8 & 0xFF;
-            let a = self.delay[pos.wrapping_sub(whole) as usize % DELAY_SIZE];
-            let b = self.delay[pos.wrapping_sub(whole + 1) as usize % DELAY_SIZE];
-            let wet = a + (((b - a) * frac) >> 8);
-            *s = ((*s + wet) * 3) >> 2;
-            time += slope;
-            pos = pos.wrapping_add(1);
-        }
+        let mut run = ChorusRun {
+            position: self.delay_pos,
+            time: self.delay_time,
+            slope: (target - self.delay_time) / FRAMES,
+        };
+        loops::chorus(&mut run, &mut self.delay, input, mix);
         self.delay_time = target;
-        self.delay_pos = pos;
+        self.delay_pos = run.position;
     }
 
     /// Volume, then a 90 Hz high-pass (the speaker cannot use what is below it), then a limiter.
-    #[inline(never)]
     fn master(&mut self, bus: &mut Bus, out: &mut [i16; BLOCK_FRAMES]) {
-        const HIGH_PASS_SHIFT: i32 = 7;
-        const MIX_LIMIT: i32 = 260_000;
-        let volume_slope = (self.volume_target - self.volume).clamp(-ONE / 64, ONE / 64) / FRAMES;
-
-        let mut volume = self.volume;
-        let mut hp1 = self.high_pass_1;
-        let mut hp2 = self.high_pass_2;
-        let mut peak = 0;
-        for s in &mut *bus {
-            // The clamp is far above any normal mix; it only rules out overflow.
-            let mut x = ((*s).clamp(-MIX_LIMIT, MIX_LIMIT) * (volume >> 12)) >> 12;
-            volume += volume_slope;
-            hp1 += ((x << 8) - hp1) >> HIGH_PASS_SHIFT;
-            x -= (hp1 + 128) >> 8; // to the nearest, so that silence is exactly zero
-            hp2 += ((x << 8) - hp2) >> HIGH_PASS_SHIFT;
-            x -= (hp2 + 128) >> 8;
-            *s = x;
-            peak = peak.max(x.abs());
-        }
-        self.volume = if volume_slope == 0 { self.volume_target } else { volume };
-        self.high_pass_1 = hp1;
-        self.high_pass_2 = hp2;
+        let slope = (self.volume_target - self.volume).clamp(-ONE / 64, ONE / 64) / FRAMES;
+        let mut run = FilterRun {
+            volume: self.volume,
+            slope,
+            low: [self.high_pass_1, self.high_pass_2],
+            highest: 0,
+            lowest: 0,
+        };
+        loops::filter(&mut run, bus);
+        self.volume = if slope == 0 { self.volume_target } else { run.volume };
+        [self.high_pass_1, self.high_pass_2] = run.low;
+        let peak = run.highest.max(-run.lowest);
 
         // Gain drops within one block, holds for longer than one cycle of the lowest note so it cannot
         // follow the waveform itself, then recovers over about 0.2 s. The clamp only catches the first
@@ -666,13 +660,9 @@ impl<'a> Synth<'a> {
         } else {
             next = wanted.min(self.limiter_gain + RECOVERY);
         }
-        let mut gain = self.limiter_gain << 12;
-        let gain_slope = ((next - self.limiter_gain) << 12) / FRAMES;
-        for (o, s) in zip(out, bus) {
-            gain += gain_slope;
-            let y = (*s * (gain >> 12)) >> 12;
-            *o = y.clamp(-Self::CEILING, Self::CEILING) as i16;
-        }
+        let run =
+            LimitRun { gain: self.limiter_gain << 12, slope: ((next - self.limiter_gain) << 12) / FRAMES };
+        loops::limit(&run, bus, out);
         self.limiter_gain = next;
     }
 
@@ -703,13 +693,15 @@ impl<'a> Synth<'a> {
             *d += l;
         }
         self.space.process(&lead, &mut dry);
-        self.apply_chorus(&mut chorus);
-        for (d, c) in zip(&mut dry, &chorus) {
-            *d += c + (self.declick >> 8);
-            self.declick -= self.declick / 64;
-        }
-        if self.declick.abs() < 64 {
-            self.declick = 0;
+        self.apply_chorus(&chorus, &mut dry);
+        if self.declick != 0 {
+            for d in &mut dry {
+                *d += self.declick >> 8;
+                self.declick -= self.declick / 64;
+            }
+            if self.declick.abs() < 64 {
+                self.declick = 0;
+            }
         }
         self.master(&mut dry, out);
     }
@@ -729,15 +721,6 @@ fn sine_at(phase: u32) -> i32 {
     i32::from(SINE[(phase >> (32 - TABLE_BITS)) as usize])
 }
 
-/// A table at a phase, on a straight line between two entries.
-#[inline(always)]
-fn read(table: &Table, phase: u32) -> i32 {
-    let at = (phase >> (32 - TABLE_BITS)) as usize;
-    let frac = (phase >> (32 - TABLE_BITS - 15) & 0x7FFF) as i32;
-    let (a, b) = (i32::from(table[at]), i32::from(table[at + 1]));
-    a + (((b - a) * frac) >> 15)
-}
-
 /// How much to add to `step` per frame to reach `next_step` in one block.
 fn step_slope(step: u32, next_step: u32) -> u32 {
     (next_step.wrapping_sub(step) as i32 / FRAMES) as u32
@@ -749,7 +732,9 @@ fn step_for(pitch: i32) -> u32 {
     let pitch = pitch.clamp(0, 126 << 16) as u32;
     let note = (pitch >> 16) as usize;
     let (low, high) = (NOTE_STEP[note], NOTE_STEP[note + 1]);
-    low + ((u64::from(high - low) * u64::from(pitch & 0xFFFF)) >> 16) as u32
+    // (high - low) * fraction >> 16, in two parts that fit 32 bits.
+    let (way, fraction) = (high - low, pitch & 0xFFFF);
+    low + (way >> 16) * fraction + (((way & 0xFFFF) * fraction) >> 16)
 }
 
 fn next_level(v: &mut Voice) -> i32 {
@@ -824,66 +809,42 @@ fn render_voice(v: &mut Voice, bus: &mut Bus, hand: &Hand, bank: Option<&SampleB
     }
 }
 
-#[inline(never)]
-fn render_table(v: &mut Voice, bus: &mut Bus, table: &Table, mut amp: i32, slope: i32, next_step: u32) {
-    let mut step = v.step;
-    let step_slope = step_slope(step, next_step);
-    let mut phase = v.phase;
-    let mut value = 0;
-    for out in bus {
-        value = (read(table, phase) * (amp >> 9)) >> 15;
-        *out += value;
-        phase = phase.wrapping_add(step);
-        step = step.wrapping_add(step_slope);
-        amp += slope;
-    }
+fn render_table(v: &mut Voice, bus: &mut Bus, wave: &Wave, amp: i32, slope: i32, next_step: u32) {
+    let step_slope = step_slope(v.step, next_step);
+    let mut run = TableRun { phase: v.phase, step: v.step, step_slope, amp, slope, last: 0 };
+    loops::table(&mut run, wave, bus);
     v.step = next_step;
-    v.phase = phase;
-    v.last = value;
+    v.phase = run.phase;
+    v.last = run.last;
 }
 
-/// Most frames of a recording that one block can touch.
-const WINDOW: usize = 2 * BLOCK_FRAMES + 1;
-/// Two frames per sample. Faster, and a block could run past its window.
-const MAX_SAMPLE_STEP: u64 = 2 << 16;
 const _: () = assert!(LOOP_OVERRUN > WINDOW);
 
-#[inline(never)]
 fn render_sample(
     v: &mut Voice,
     bus: &mut Bus,
     zone: &SampleZone,
     bank: Option<&SampleBank>,
-    mut amp: i32,
+    amp: i32,
     slope: i32,
 ) {
     let Some(window) = bank.and_then(|b| b.window::<WINDOW>(zone, v.position)) else {
         v.stage = Stage::Idle; // the bank is shorter than its own list says
         return;
     };
-    let mut offset = v.phase; // Q16 frames from the start of the window
-    let mut value = 0;
-    for out in bus {
-        let at = (offset >> 16) as usize % (WINDOW - 1); // never wraps, and the compiler can see it fits
-        let frac = ((offset & 0xFFFF) >> 2) as i32;
-        let (a, b) = (i32::from(window[at]), i32::from(window[at + 1]));
-        value = ((a + (((b - a) * frac) >> 14)) * (amp >> 9)) >> 15;
-        *out += value;
-        offset += v.step;
-        amp += slope;
-    }
-    v.position += offset >> 16;
-    v.phase = offset & 0xFFFF;
+    let mut run = SampleRun { offset: v.phase, step: v.step, amp, slope, last: 0 };
+    loops::sample(&mut run, window, bus);
+    v.position += run.offset >> 16;
+    v.phase = run.offset & 0xFFFF;
     if v.position >= zone.loop_start + zone.loop_frames {
         v.position -= zone.loop_frames;
     }
-    v.last = value;
+    v.last = run.last;
 }
 
 /// The Prisoner's instrument as three groups of partials: the fundamental, the second, and the rest.
 /// Their levels follow the pitch as measured, note by note, between G4 and D6. Below that the overtones
 /// rise instead, so a small speaker can still carry the note.
-#[inline(never)]
 fn render_partials(v: &mut Voice, bus: &mut Bus, pitch: i32, next_step: u32) {
     /// Pitch, Q16, and the level of each group, Q12.
     #[rustfmt::skip]
@@ -903,30 +864,44 @@ fn render_partials(v: &mut Voice, bus: &mut Bus, pitch: i32, next_step: u32) {
     let mix = (pitch - low_pitch) / ((high_pitch - low_pitch) >> 12); // Q12
 
     let amp = mul_q15(v.level, v.patch.gain) >> 8; // finer steps than the output, for smooth fades
-    let mut now = v.tone;
-    let mut slope = [0; 3];
+    let mut run = PartialsRun {
+        phase: v.phase,
+        step: v.step,
+        step_slope: step_slope(v.step, next_step),
+        level: v.tone,
+        slope: [0; 3],
+        last: 0,
+    };
     for i in 0..3 {
         let weight = low[i] + (((high[i] - low[i]) * mix) >> 12);
         v.tone[i] = amp * weight;
-        slope[i] = (v.tone[i] - now[i]) / FRAMES;
+        run.slope[i] = (v.tone[i] - run.level[i]) / FRAMES;
     }
-    let mut phase = v.phase;
-    let mut step = v.step;
-    let step_slope = step_slope(step, next_step);
-    let mut value = 0;
-    for out in bus {
-        value = (read(&SINE, phase) * (now[0] >> 13)
-            + read(&SINE, phase.wrapping_mul(2)) * (now[1] >> 13)
-            + read(&tables::OVERTONES, phase) * (now[2] >> 13))
-            >> 15;
-        *out += value;
-        phase = phase.wrapping_add(step);
-        step = step.wrapping_add(step_slope);
-        for i in 0..3 {
-            now[i] += slope[i];
+    loops::partials(&mut run, bus);
+    v.step = next_step;
+    v.phase = run.phase;
+    v.last = run.last;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_arithmetic_matches_64_bits() {
+        for (&a, &b) in NOTE_STEP.iter().flat_map(|a| NOTE_STEP.iter().map(move |b| (a, b))) {
+            assert_eq!(u64::from(ratio_q16(a, b)), (u64::from(a) << 16) / u64::from(b));
+        }
+        let mut x = 1u32;
+        for _ in 0..1_000_000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (level, q15) = (x as i32 >> 7, (x % 32_769) as i32);
+            assert_eq!(i64::from(mul_q15(level, q15)), (i64::from(level) * i64::from(q15)) >> 15);
+        }
+        for pitch in 0..126 << 16 {
+            let (note, fraction) = ((pitch >> 16) as usize, pitch as u64 & 0xFFFF);
+            let (low, high) = (u64::from(NOTE_STEP[note]), u64::from(NOTE_STEP[note + 1]));
+            assert_eq!(u64::from(step_for(pitch)), low + (((high - low) * fraction) >> 16));
         }
     }
-    v.phase = phase;
-    v.step = next_step;
-    v.last = value;
 }

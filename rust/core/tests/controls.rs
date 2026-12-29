@@ -13,9 +13,9 @@ fn key_press_is_fast_and_release_is_clean() {
     assert_eq!(k.update(true), None);
     assert_eq!(k.update(true), Some(Edge::Press));
     assert!((0..1000).all(|_| k.update(true).is_none()));
-    assert!((0..15).all(|_| k.update(false).is_none()));
+    assert!((0..31).all(|_| k.update(false).is_none()));
     assert_eq!(k.update(true), None); // bounce restarts the wait
-    assert!((0..15).all(|_| k.update(false).is_none()));
+    assert!((0..31).all(|_| k.update(false).is_none()));
     assert_eq!(k.update(false), Some(Edge::Release));
 }
 

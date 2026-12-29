@@ -105,3 +105,31 @@ pub static ORGAN: Table = mix(&[(1, 5), (3, 3), (2, 8), (4, 6), (6, 3), (8, 3), 
 pub static THEREMIN: Table = mix(&[(1, 100), (2, 42), (3, 20), (4, 9), (5, 5), (6, 2), (8, 1)]);
 /// Partials 3 to 6 keep these proportions on every note of the Prisoner recording.
 pub static OVERTONES: Table = mix(&[(3, 1000), (4, 225), (5, 55), (6, 16)]);
+
+/// A table in the form that `loops::thumb` reads. Each word holds an entry and the way to the next one,
+/// so that a reading takes one load, one multiplication, and no masks.
+pub type Packed = [u32; TABLE_SIZE];
+
+/// With entry `a` at `index`, `d` to the next entry and `f` the fraction in Q15, a reading is
+/// `a + (d * f >> 15)`, the same as `(a << 16) + 2 * d * f` shifted down by 16.
+///
+/// The phase shifted down by 6, as a signed number, is `F = (index << 15) + f`, where `index` counts
+/// from -1024. So the reading is also `((a - d * index) << 16) + 2 * d * F`. That needs no fraction cut
+/// out of the phase, and whatever does not fit 32 bits cancels.
+///
+/// The upper half of a word is `a - d * index`. The lower half is `g = -2 * d`, signed, and it borrows
+/// from the upper half. Adding `g * !F = -g * F - g` to the whole word also takes `g` out of it again,
+/// and leaves exactly the sum above. `!F` comes from keeping the phase inverted, which reverses the order
+/// of the table.
+pub const fn pack(table: &Table) -> Packed {
+    let mut packed = [0; TABLE_SIZE];
+    let mut i = 0;
+    while i < TABLE_SIZE {
+        let index = if i < TABLE_SIZE / 2 { i as i32 } else { i as i32 - TABLE_SIZE as i32 };
+        let (a, d) = (table[i] as i32, table[i + 1] as i32 - table[i] as i32);
+        assert!(d.abs() < 1 << 14);
+        packed[TABLE_SIZE - 1 - i] = (((a - d * index) as u32) << 16).wrapping_add((-2 * d) as u32);
+        i += 1;
+    }
+    packed
+}

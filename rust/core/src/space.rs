@@ -1,6 +1,9 @@
 //! A large, dark room: eight delay lines feeding each other, at half the sample rate. Costs nothing
 //! once it has rung out.
 
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+mod thumb;
+
 use crate::tables::{exp_f32, pow10_f32};
 
 const RATE: f32 = 24_000.0;
@@ -9,6 +12,7 @@ const INPUT_LIMIT: i32 = 20_000;
 /// Prime lengths, 45 to 117 ms, so their echoes never pile up.
 const LENGTH: [u16; LINES] = [1087, 1283, 1499, 1697, 1949, 2203, 2503, 2797];
 const RING_BLOCKS: u32 = 121; // longer than the longest line
+const QUIET: i32 = 3; // no line rings louder: the room may go to rest
 const START: [u16; LINES] = {
     let mut s = [0; LINES];
     let mut i = 1;
@@ -57,8 +61,25 @@ impl Space {
     }
 
     /// Adds the room's answer to `input` onto `out`. The block length must be even.
-    #[inline(never)]
     pub fn process<const N: usize>(&mut self, input: &[i32; N], out: &mut [i32; N]) {
+        #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+        self.process_with(Self::echo, input, out);
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
+        self.process_with(Self::echo_thumb, input, out);
+    }
+
+    /// `process` in plain Rust on every machine, to compare with.
+    pub fn process_plain<const N: usize>(&mut self, input: &[i32; N], out: &mut [i32; N]) {
+        self.process_with(Self::echo, input, out);
+    }
+
+    #[inline(always)]
+    fn process_with<const N: usize>(
+        &mut self,
+        echo: fn(&mut Self, &[i32; N], &mut [i32; N]) -> bool,
+        input: &[i32; N],
+        out: &mut [i32; N],
+    ) {
         const { assert!(N.is_multiple_of(2)) };
         if input.iter().any(|&x| x != 0) {
             self.ring = RING_BLOCKS;
@@ -66,7 +87,12 @@ impl Space {
         if self.resting() {
             return;
         }
+        self.ring = if echo(self, input, out) { RING_BLOCKS } else { self.ring - 1 };
+    }
 
+    /// The echoes of one block. True if any line is louder than `QUIET`.
+    #[inline(never)]
+    fn echo<const N: usize>(&mut self, input: &[i32; N], out: &mut [i32; N]) -> bool {
         let mut loudest = 0;
         for (pair, answer) in input.as_chunks::<2>().0.iter().zip(out.as_chunks_mut::<2>().0) {
             let x = ((pair[0] + pair[1]) / 8).clamp(-INPUT_LIMIT, INPUT_LIMIT);
@@ -101,14 +127,20 @@ impl Space {
             answer[1] += now;
             self.last = now;
         }
-        self.ring = if loudest > 3 { RING_BLOCKS } else { self.ring - 1 };
         self.loudest = self.loudest.max(loudest);
+        loudest > QUIET
+    }
+
+    /// For tests: true if both rooms will sound the same for ever.
+    pub fn same_as(&self, other: &Self) -> bool {
+        let numbers = |s: &Self| (s.at, s.damped, s.last, s.ring);
+        numbers(self) == numbers(other) && self.line.iter().eq(&other.line)
     }
 
     pub fn resting(&self) -> bool {
         self.ring == 0
     }
-    /// For tests: stays below `SAFE`.
+    /// For tests: stays below `SAFE`. Only the plain version keeps it.
     pub fn loudest(&self) -> i32 {
         self.loudest
     }
