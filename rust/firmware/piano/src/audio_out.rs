@@ -186,6 +186,8 @@ impl Core1 {
             if time_us != 0 {
                 raise(&STATS.max_wait_us, time::now_us().wrapping_sub(time_us));
             }
+            // A new note depends on it, and core 0 sets it before it sends the note.
+            self.synth.set_bend(Bend::unpack(BEND.load(Relaxed)));
             self.synth.handle(event);
             self.taken = self.taken.wrapping_add(1);
         }

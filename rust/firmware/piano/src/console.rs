@@ -79,6 +79,10 @@ impl Console {
     }
 
     fn run(&mut self, command: u8, rest: &[u8], piano: &mut Piano) {
+        // Commands that stop the music must stand alone: other programs try serial ports with "AT" and the like.
+        if matches!(command, b'R' | b'W' | b'A' | b'B') && !rest.is_empty() {
+            return;
+        }
         let value = parse_number(rest).map_or(0, |(value, _)| value);
         match command {
             b'i' => print_status(piano),

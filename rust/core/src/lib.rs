@@ -8,6 +8,7 @@ pub mod debounce;
 pub mod hand_pedal;
 pub mod hand_tracker;
 pub mod keymap;
+pub mod midi_in;
 pub mod midi_out;
 pub mod sample_bank;
 pub mod settings;

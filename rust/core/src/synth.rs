@@ -17,6 +17,7 @@ pub const DEFAULT_VOLUME: u8 = 50;
 pub const FROM_KEYS: u8 = 1;
 pub const FROM_USB: u8 = 2;
 pub const FROM_TEST: u8 = 4;
+pub const FROM_HAND: u8 = 8; // Theremin and Prisoner: the keys and the hand together
 
 /// Saved in flash by number, so add new ones at the end.
 #[repr(u8)]
@@ -51,12 +52,17 @@ pub enum SynthEvent {
         note: u8,
         source: u8,
     },
+    /// Silence, whoever holds the notes.
     AllOff,
+    /// This holder lets go of everything.
+    LetGo(u8),
     Chime(u8),
     /// 0 to 100.
     Volume(u8),
     SelectSound(Sound),
     Pedal(bool),
+    /// Pitch bend for the notes of the PC, in semitones, Q8. For the sounds a hand can bend.
+    UsbBend(i16),
 }
 
 const ONE: i32 = 1 << 24; // envelope and volume full scale
@@ -237,7 +243,35 @@ impl Voice {
     /// Notes from the keys follow the hand while held. Once let go they keep their last pitch, and notes
     /// from USB never follow it: they are played by the PC.
     fn follows_hand(&self) -> bool {
-        self.patch.hand && self.stage != Stage::Release && self.holders & !FROM_USB != 0
+        self.patch.hand && self.held() && self.holders & !FROM_USB != 0
+    }
+    /// Notes that only the PC holds follow its pitch bend.
+    fn follows_usb(&self) -> bool {
+        self.patch.hand && self.held() && self.holders == FROM_USB
+    }
+    fn held(&self) -> bool {
+        !matches!(self.stage, Stage::Release | Stage::Idle)
+    }
+}
+
+/// A bend in semitones, Q16, smoothed twice.
+struct Slide {
+    target: i32,
+    first: i32,
+    second: i32,
+}
+
+impl Slide {
+    const REST: Self = Self { target: 0, first: 0, second: 0 };
+
+    /// `heard`: some note follows it. Otherwise it jumps, so that new notes speak at the right pitch at once.
+    fn advance(&mut self, heard: bool) {
+        const SHIFT: i32 = 3;
+        if !heard {
+            (self.first, self.second) = (self.target, self.target);
+        }
+        self.first += (self.target - self.first) >> SHIFT;
+        self.second += (self.first - self.second) >> SHIFT;
     }
 }
 
@@ -254,10 +288,10 @@ pub struct Synth<'a> {
     declick: i32, // Q8, fades out whatever a cut-off voice was doing
 
     bend_target: Bend,
-    bend_1: i32, // semitones, Q16, smoothed twice
-    bend_2: i32,
-    vibrato: i32, // Q8
-    sway: i32,    // semitones, Q16
+    bend: Slide,     // of the hand
+    usb_bend: Slide, // of the PC
+    vibrato: i32,    // Q8
+    sway: i32,       // semitones, Q16
     vibrato_phase: u32,
     lead_sway: i32, // semitones, Q16
     lead_sway_phase: u32,
@@ -293,8 +327,8 @@ impl<'a> Synth<'a> {
             pedal: false,
             declick: 0,
             bend_target: Bend { up: 0, vibrato: 0, steady: false },
-            bend_1: 0,
-            bend_2: 0,
+            bend: Slide::REST,
+            usb_bend: Slide::REST,
             vibrato: 0,
             sway: 0,
             vibrato_phase: 0,
@@ -346,8 +380,14 @@ impl<'a> Synth<'a> {
                     }
                 }
             }
+            SynthEvent::LetGo(source) => {
+                for i in 0..VOICE_COUNT {
+                    self.let_go(i, source);
+                }
+            }
             SynthEvent::Chime(note) => self.note_on(note & 0x7F, 0, &CHIME),
             SynthEvent::Volume(percent) => self.volume_target = volume_gain(percent),
+            SynthEvent::UsbBend(up) => self.usb_bend.target = i32::from(up) << 8,
             // Notes already sounding keep the sound they started with.
             SynthEvent::SelectSound(sound) => match sound {
                 Sound::Organ => self.sound = &ORGAN,
@@ -369,11 +409,12 @@ impl<'a> Synth<'a> {
         }
     }
 
-    /// The note a new one should slide from: the newest still held, unless both belong to the same chord.
-    fn glide_source(&self, patch: &'static Patch) -> Option<&Voice> {
+    /// The note a new one should slide from: the newest still held by the same player, unless both belong
+    /// to the same chord.
+    fn glide_source(&self, patch: &'static Patch, source: u8) -> Option<&Voice> {
         self.voices
             .iter()
-            .filter(|v| v.sounding() && v.plays(patch) && v.holders != 0)
+            .filter(|v| v.sounding() && v.plays(patch) && v.holders & source != 0)
             .min_by_key(|v| self.next_age.wrapping_sub(v.age))
             .filter(|v| self.block.wrapping_sub(v.started) > CHORD_BLOCKS)
     }
@@ -384,7 +425,14 @@ impl<'a> Synth<'a> {
                 v.damped = true;
             }
         }
+        // A note that still fades at another pitch, where the hand left it, is left to fade.
+        const SAME_PITCH: i32 = 1 << 14; // a quarter of a semitone
+        let bend =
+            if source == FROM_USB { self.usb_bend.target } else { i32::from(self.bend_target.up) << 8 };
         for v in self.voices.iter_mut().filter(|v| v.note == note && v.sounding() && v.plays(patch)) {
+            if patch.hand && v.stage == Stage::Release && (v.bend - bend).abs() > SAME_PITCH {
+                continue;
+            }
             if patch.table.is_none() {
                 // A struck string: the old sound is damped while a new strike begins.
                 source |= v.holders;
@@ -410,7 +458,7 @@ impl<'a> Synth<'a> {
         // continuous. Any other stolen voice is cut and its last value faded out.
         let steady = self.bend_target.steady && source != FROM_USB;
         // Slide, phase and vibrato of the note this one grows out of.
-        let from = if patch.lead { self.glide_source(patch) } else { None }
+        let from = if patch.lead { self.glide_source(patch, source) } else { None }
             .map(|f| (((i32::from(f.note) - i32::from(note)) << 16) + f.glide_2, f.phase, f.vibrato));
 
         let picked = self.pick_voice();
@@ -457,14 +505,20 @@ impl<'a> Synth<'a> {
 
     fn note_off(&mut self, note: u8, source: u8) {
         for i in 0..VOICE_COUNT {
-            let v = &mut self.voices[i];
-            if v.note != note || v.holders & source == 0 || !v.sounding() {
-                continue;
+            if self.voices[i].note == note {
+                self.let_go(i, source);
             }
-            v.holders &= !source;
-            if v.holders == 0 && !(self.pedal && v.patch.pedal) {
-                self.release_voice(i);
-            }
+        }
+    }
+
+    fn let_go(&mut self, index: usize, source: u8) {
+        let v = &mut self.voices[index];
+        if v.holders & source == 0 || !v.sounding() {
+            return;
+        }
+        v.holders &= !source;
+        if v.holders == 0 && !(self.pedal && v.patch.pedal) {
+            self.release_voice(index);
         }
     }
 
@@ -515,15 +569,11 @@ impl<'a> Synth<'a> {
     /// The sensor reports about 60 times a second. Two smoothing stages of 9 ms, and a straight glide
     /// within each block, turn those steps into one continuous slide.
     fn advance_bend(&mut self) {
-        const SHIFT: i32 = 3;
-        let target = i32::from(self.bend_target.up) << 8;
-        if !self.voices.iter().any(|v| v.sounding() && v.level != 0 && v.follows_hand()) {
-            // New notes speak at the right pitch at once.
-            self.bend_1 = target;
-            self.bend_2 = target;
-        }
-        self.bend_1 += (target - self.bend_1) >> SHIFT;
-        self.bend_2 += (self.bend_1 - self.bend_2) >> SHIFT;
+        let heard = |follows: fn(&Voice) -> bool| self.voices.iter().any(|v| v.level != 0 && follows(v));
+        let (by_hand, by_usb) = (heard(Voice::follows_hand), heard(Voice::follows_usb));
+        self.bend.target = i32::from(self.bend_target.up) << 8;
+        self.bend.advance(by_hand);
+        self.usb_bend.advance(by_usb);
         self.vibrato += ((i32::from(self.bend_target.vibrato) << 8) - self.vibrato) >> 4;
         self.vibrato_phase = self.vibrato_phase.wrapping_add(const { slow_step(5.5) });
         self.sway = (sine_at(self.vibrato_phase) * (self.vibrato >> 4)) >> 12;
@@ -623,7 +673,8 @@ impl<'a> Synth<'a> {
         self.block = self.block.wrapping_add(1);
         self.advance_bend();
         let hand = Hand {
-            bend: self.bend_2,
+            bend: self.bend.second,
+            usb_bend: self.usb_bend.second,
             steady: self.bend_target.steady,
             sway: self.sway,
             lead_sway: self.lead_sway,
@@ -657,6 +708,7 @@ impl<'a> Synth<'a> {
 /// What the hand does to the notes during one block.
 struct Hand {
     bend: i32,
+    usb_bend: i32, // and the PC, to its own notes
     steady: bool,
     sway: i32,
     lead_sway: i32,
@@ -726,6 +778,8 @@ fn render_voice(v: &mut Voice, bus: &mut Bus, hand: &Hand, bank: Option<&SampleB
         if v.follows_hand() {
             v.bend = hand.bend;
             v.vibrato = (v.vibrato + if hand.steady { -1 } else { 1 }).clamp(0, FULL_VIBRATO);
+        } else if v.follows_usb() {
+            v.bend = hand.usb_bend;
         }
         pitch += v.bend
             + v.glide_2

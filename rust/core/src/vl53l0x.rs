@@ -236,7 +236,10 @@ impl<B: Bus> Vl53l0x<B> {
     }
 
     async fn set_up(&self) {
-        // Reset, in case it was still measuring from before a restart of this board.
+        // Back to the ordinary registers, in case a fault or a restart of this board came while others were
+        // switched in. On those, neither the reset nor the ID below would work.
+        self.write_all(&[(0xFF, 0x00), (0x80, 0x00)]).await;
+        // Reset, in case it was still measuring.
         self.write(0xBF, 0x00).await;
         self.sleep(2_000).await;
         self.write(0xBF, 0x01).await;

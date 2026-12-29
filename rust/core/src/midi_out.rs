@@ -70,8 +70,14 @@ impl MidiOut {
         self.want = NoteSet::EMPTY;
         self.want_pedal = false;
         self.want_bend = Self::BEND_CENTRE;
+        self.start_again();
+    }
+    /// For a PC that has just appeared, and may know nothing or have missed something: silence, and then
+    /// everything as it is now.
+    pub fn start_again(&mut self) {
         self.panic_step = 0;
         self.panic_pending = true;
+        self.range_step = 0;
     }
 
     /// `write` returns false when the USB buffer is full.
@@ -81,6 +87,19 @@ impl MidiOut {
     }
 
     fn send(&mut self, write: &mut impl FnMut(Packet) -> Option<()>) -> Option<()> {
+        if self.panic_pending {
+            // Also the notes that are wanted again since: the panic ends them.
+            for note in self.sent.iter() {
+                write([0x08, 0x80, note, 0])?;
+                self.sent.remove(note);
+            }
+            while let Some(&packet) = PANIC.get(self.panic_step) {
+                write(packet)?;
+                self.panic_step += 1;
+            }
+            (self.sent_pedal, self.sent_bend) = (false, Self::BEND_CENTRE);
+            self.panic_pending = false;
+        }
         // Before the note-offs, so a pedal pressed just as the keys rise still catches them.
         if self.want_pedal != self.sent_pedal {
             write([0x0B, 0xB0, 64, if self.want_pedal { 127 } else { 0 }])?;
@@ -91,14 +110,6 @@ impl MidiOut {
                 write([0x08, 0x80, note, 0])?;
                 self.sent.remove(note);
             }
-        }
-        while let Some(&packet) = PANIC.get(self.panic_step) {
-            write(packet)?;
-            self.panic_step += 1;
-        }
-        if self.panic_pending {
-            self.sent_bend = Self::BEND_CENTRE; // the panic centred it
-            self.panic_pending = false;
         }
         // Before new notes, so they start at the right pitch.
         if self.want_bend != self.sent_bend {

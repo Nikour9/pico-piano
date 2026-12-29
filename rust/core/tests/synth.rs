@@ -133,3 +133,17 @@ fn volume_zero_is_silent() {
     r.run(0.2);
     assert_eq!(r.peak(), 0);
 }
+
+#[test]
+fn the_pc_lets_go_only_of_its_own_notes() {
+    let mut r = Rig::new(Sound::Organ, 50);
+    r.on(60);
+    r.send(SynthEvent::NoteOn { note: 64, source: FROM_USB });
+    r.send(SynthEvent::NoteOn { note: 60, source: FROM_USB });
+    r.send(SynthEvent::LetGo(FROM_USB));
+    r.run(1.0);
+    assert_eq!(r.synth.active_voices(), 1);
+    r.off(60);
+    r.run(1.0);
+    assert_eq!(r.synth.active_voices(), 0);
+}

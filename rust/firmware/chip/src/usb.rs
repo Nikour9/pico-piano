@@ -130,6 +130,11 @@ impl Usb {
         self.port.configured
     }
 
+    /// True while the PC has the device set up and is not asleep.
+    pub fn awake(&self) -> bool {
+        self.port.configured && self.device.state() == UsbDeviceState::Configured
+    }
+
     /// True if a program on the PC has the console open.
     pub fn console_open(&self) -> bool {
         self.port.configured && self.port.open
@@ -253,6 +258,10 @@ struct Port {
     /// The last packet was full, so the PC may still expect more.
     unfinished: bool,
     midi_unfinished: bool,
+    /// When the PC last took a packet, or could have.
+    midi_taken_us: u32,
+    /// No program listens. Taking no more lets `MidiOut` send just the difference once one does.
+    midi_ignored: bool,
     frame: Frame,
     midi_waiting: [Packet; Self::MIDI_QUEUE],
     midi_count: usize,
@@ -294,6 +303,8 @@ impl Port {
             },
             unfinished: false,
             midi_unfinished: false,
+            midi_taken_us: 0,
+            midi_ignored: false,
             frame: Frame { number: 0, after_us: 0, before_us: 0, looked_us: 0 },
             midi_waiting: [[0; 4]; Self::MIDI_QUEUE],
             midi_count: 0,
@@ -321,7 +332,7 @@ impl Port {
     }
 
     fn queue_midi(&mut self, packet: Packet) -> bool {
-        if !self.configured || self.midi_count == Self::MIDI_QUEUE {
+        if !self.configured || self.midi_ignored || self.midi_count == Self::MIDI_QUEUE {
             return false;
         }
         self.midi_waiting[self.midi_count] = packet;
@@ -331,12 +342,21 @@ impl Port {
     }
 
     fn send_midi(&mut self) {
+        const PATIENCE_US: u32 = 50_000;
         let count = self.midi_count.min(PACKET_BYTES / 4);
         let nothing = count == 0 && !self.midi_unfinished;
+        let now_us = time::now_us();
+        if nothing {
+            self.midi_taken_us = now_us;
+        }
         if !self.configured || nothing || self.frame.ending() {
             return;
         }
-        if self.midi_in.write(self.midi_waiting[..count].as_flattened()).is_ok() {
+        if self.midi_in.write(self.midi_waiting[..count].as_flattened()).is_err() {
+            self.midi_ignored |= now_us.wrapping_sub(self.midi_taken_us) > PATIENCE_US;
+        } else {
+            self.midi_taken_us = now_us;
+            self.midi_ignored = false;
             self.midi_unfinished = count == PACKET_BYTES / 4;
             self.midi_waiting.copy_within(count..self.midi_count, 0);
             self.midi_count -= count;
@@ -382,6 +402,7 @@ impl UsbClass<UsbBus> for Port {
         self.console_waiting.clear();
         self.unfinished = false;
         self.midi_unfinished = false;
+        self.midi_ignored = false;
         self.midi_count = 0;
         self.midi_read_at = 0;
         self.midi_read_end = 0;

@@ -1,6 +1,9 @@
 //! Keys, button, MIDI output and the queue between the cores.
 
+mod common;
+
 use pico_piano_core::debounce::{Button, ButtonEvent, Edge, KeyDebouncer};
+use pico_piano_core::midi_in::BendIn;
 use pico_piano_core::midi_out::{MidiOut, Packet};
 use pico_piano_core::spsc_queue::SpscQueue;
 
@@ -238,4 +241,89 @@ fn queue_has_only_two_ends() {
     let queue = SpscQueue::<u8, 2>::new();
     let _ends = queue.split();
     queue.split();
+}
+
+/// Random playing for a PC that stalls at random. Once it has caught up it knows exactly what sounds.
+#[test]
+fn midi_always_catches_up() {
+    #[derive(Debug, PartialEq, Clone, Default)]
+    struct Pc(std::collections::BTreeSet<u8>, bool, u16);
+    impl Pc {
+        fn hear(&mut self, [_, status, a, b]: Packet) {
+            match (status, a) {
+                (0x90, _) => _ = self.0.insert(a),
+                (0x80, _) => _ = self.0.remove(&a),
+                (0xB0, 64) => self.1 = b >= 64,
+                (0xB0, 120 | 123) => self.0.clear(),
+                (0xE0, _) => self.2 = u16::from(a) | u16::from(b) << 7,
+                _ => {}
+            }
+        }
+    }
+    let mut random = common::Random(3);
+    for _story in 0..20_000 {
+        let quiet = Pc(Default::default(), false, MidiOut::BEND_CENTRE);
+        let (mut midi, mut pc, mut truth) = (MidiOut::new(), quiet.clone(), quiet.clone());
+        for _ in 0..12 {
+            let note = 60 + random.below(4) as u8;
+            match random.below(8) {
+                0 | 1 => {
+                    midi.note(note, true);
+                    truth.0.insert(note);
+                }
+                2 => {
+                    midi.note(note, false);
+                    truth.0.remove(&note);
+                }
+                3 => {
+                    truth.1 = random.below(2) == 1;
+                    midi.pedal(truth.1);
+                }
+                4 => {
+                    truth.2 = 8192 + random.below(3) as u16 * 1000;
+                    midi.bend(truth.2);
+                }
+                5 => {
+                    midi.panic();
+                    truth = quiet.clone();
+                }
+                _ => {
+                    let mut room = random.below(8);
+                    midi.flush(|p| {
+                        let taken = room > 0;
+                        if taken {
+                            pc.hear(p);
+                            room -= 1;
+                        }
+                        taken
+                    });
+                }
+            }
+        }
+        flush(&mut midi).into_iter().for_each(|p| pc.hear(p));
+        assert_eq!(pc, truth);
+    }
+}
+
+#[test]
+fn a_new_pc_is_told_what_sounds() {
+    let mut midi = MidiOut::new();
+    midi.note(60, true);
+    midi.pedal(true);
+    flush(&mut midi);
+    midi.start_again();
+    let sent = flush(&mut midi);
+    assert_eq!(sent[sent.len() - 2..], [[0x0B, 0xB0, 64, 127], [0x09, 0x90, 60, 100]]);
+}
+
+#[test]
+fn bend_range_from_the_pc() {
+    let mut bend = BendIn::new();
+    assert_eq!(bend.wheel(127, 127), 512); // 2 semitones
+    for (number, value) in [(101, 0), (100, 0), (6, 12), (101, 127), (100, 127), (6, 3)] {
+        bend.controller(number, value);
+    }
+    assert_eq!((bend.wheel(0, 0), bend.wheel(127, 95), bend.wheel(0, 64)), (-3072, 1536, 0));
+    bend.wheel(127, 127);
+    assert_eq!(bend.controller(121, 0), Some(0));
 }

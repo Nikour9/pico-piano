@@ -152,7 +152,10 @@ fn every_held_key_sounds_and_bends() {
     assert!((p.up() - 6.0).abs() < 0.05);
     p.hand.hold(40.0, 80);
     assert_eq!(p.up(), 12.0);
-    p.key(64, false); // one finger up: only that note ends
+    p.wait(0.2);
+    p.key(64, false); // one finger up: only that note ends, a moment later
+    assert_eq!(p.playing(), [60, 64, 67]);
+    p.wait(0.06);
     assert_eq!(p.playing(), [60, 67]);
     p.key(65, true);
     assert_eq!(p.playing(), [60, 65, 67]);
@@ -168,7 +171,9 @@ fn hand_alone_keeps_the_last_chord() {
     p.wait(0.5);
     for note in [60, 57, 64] {
         p.key(note, false); // fingers lift unevenly
+        assert_eq!(p.playing(), [57, 60, 64]); // and no note stops in between
         p.wait(0.03);
+        assert_eq!(p.playing(), [57, 60, 64]);
     }
     p.hand.hold(200.0, 3);
     assert_eq!(p.playing(), [57, 60, 64]);
@@ -179,6 +184,7 @@ fn hand_alone_keeps_the_last_chord() {
     p.key(52, true);
     p.wait(0.1);
     p.key(50, false);
+    assert_eq!(p.playing(), [52]); // the replaced note ends at once
     p.wait(0.4);
     p.key(52, false);
     assert_eq!(p.playing(), [52]);
@@ -328,4 +334,28 @@ fn hand_works_the_pedal() {
     assert!(pedal.update(&h.tracker));
     h.tracker.tick(h.now + 150_000); // sensor lost
     assert!(!pedal.update(&h.tracker));
+}
+
+/// Played again while it still fades where the hand had bent it, a note starts at its own pitch at once.
+/// Notes from the PC follow only its own pitch bend.
+#[test]
+fn a_bend_does_not_stick_to_the_note() {
+    for (event, wheel, note) in [
+        (SynthEvent::NoteOn { note: 60, source: FROM_KEYS }, 0, 60.0),
+        (SynthEvent::NoteOn { note: 60, source: FROM_USB }, 0, 60.0),
+        (SynthEvent::NoteOn { note: 60, source: FROM_USB }, 3 * 256, 63.0),
+    ] {
+        let mut v = voice();
+        v.on(60);
+        run(&mut v, 6.0, 0, 200);
+        v.off(60);
+        run(&mut v, 6.0, 0, 20);
+        v.synth.set_bend(Bend::default());
+        v.send(SynthEvent::UsbBend(wheel));
+        v.send(event);
+        run(&mut v, 0.0, 0, 500); // the old note is gone
+        v.audio.clear();
+        run(&mut v, 0.0, 0, 200);
+        assert!(level(&v, note) > 1000.0 && level(&v, 66.0) < 50.0);
+    }
 }

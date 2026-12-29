@@ -194,3 +194,17 @@ fn one_bad_transfer_is_only_a_hiccup() {
     r.run(0.5);
     assert!(r.driver.errors() > 0 && r.driver.restarts() == 0 && r.driver.ready());
 }
+
+/// The wires fail for a moment, but not the power: whatever was switched over in the sensor stays so.
+#[test]
+fn a_fault_at_any_moment_of_the_set_up_is_survived() {
+    for half_ms in 0..160 {
+        let mut r = Rig::new();
+        r.run(f64::from(half_ms) * 0.0005);
+        r.sensor.borrow_mut().plugged = false;
+        r.run(0.002);
+        r.sensor.borrow_mut().plugged = true;
+        r.run(1.5);
+        assert!(r.driver.ready() && r.last.mm == 250, "dead after a fault at {half_ms} half milliseconds");
+    }
+}

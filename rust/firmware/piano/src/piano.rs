@@ -5,9 +5,10 @@ use pico_piano_core::{
     debounce::{Button, ButtonEvent},
     hand_pedal::HandPedal,
     hand_tracker::HandTracker,
+    midi_in::BendIn,
     midi_out::MidiOut,
     settings::Settings,
-    synth::{DEFAULT_VOLUME, FROM_KEYS, FROM_USB, Sound, SynthEvent},
+    synth::{DEFAULT_VOLUME, FROM_HAND, FROM_KEYS, FROM_USB, Sound, SynthEvent},
     theremin::{NoteSet, Theremin},
     vl53l0x::{DistanceReading, Vl53l0x},
 };
@@ -57,6 +58,8 @@ pub struct Piano<'a> {
     hand_pedal: HandPedal,
     pedal_by_hand: bool,
     pedal_by_usb: bool, // or by the console
+    pc_awake: bool,
+    usb_bend: BendIn,
     theremin: Theremin,
     theremin_notes: NoteSet, // sounding now
     theremin_changed: bool,  // a key moved: answer at once
@@ -97,6 +100,8 @@ impl<'a> Piano<'a> {
             hand_pedal: HandPedal::default(),
             pedal_by_hand: false,
             pedal_by_usb: false,
+            pc_awake: false,
+            usb_bend: BendIn::new(),
             theremin: Theremin::new(),
             theremin_notes: NoteSet::EMPTY,
             theremin_changed: false,
@@ -131,9 +136,8 @@ impl<'a> Piano<'a> {
     }
 
     fn on_key(&mut self, event: KeyEvent) {
-        if event.down && self.button.pressed() {
+        if event.down && self.button.pressed() && self.shift_key(event.note) {
             self.button.use_as_shift();
-            self.shift_key(event.note);
             return;
         }
         // Releases always pass, so a note held before GP13 still ends. Releasing a key that only
@@ -142,8 +146,8 @@ impl<'a> Piano<'a> {
         self.key_presses += u32::from(event.down);
     }
 
-    /// Keys pressed while GP13 is held change settings instead of playing.
-    fn shift_key(&mut self, note: u8) {
+    /// While GP13 is held, two keys change the volume instead of playing. True if this is one.
+    fn shift_key(&mut self, note: u8) -> bool {
         const TOP_KEY: u8 = LOWEST_NOTE + KEY_COUNT as u8 - 1;
         const NEXT_KEY: u8 = TOP_KEY - 1;
         const STEP: i32 = 5;
@@ -151,23 +155,24 @@ impl<'a> Piano<'a> {
         match note {
             TOP_KEY => self.set_volume(volume + STEP),
             NEXT_KEY => self.set_volume(volume - STEP),
-            _ => return,
+            _ => return false,
         }
         self.remember_volume();
         self.audio.send(SynthEvent::Chime(72)); // lets you hear the new level
+        true
     }
 
     pub fn play_key(&mut self, note: u8, down: bool, time_us: u32) {
         if self.sound.follows_hand() {
             self.theremin.key(note, down, time::now_us());
             self.theremin_changed = true;
-            // Other releases go on: they end a note begun with another sound.
-            if down || self.theremin_notes.has(note) {
+            if down {
                 return;
             }
         }
+        // With those sounds, a release still ends a note begun with another sound.
         self.note(note, down, FROM_KEYS, time_us);
-        self.midi.note(note, down);
+        self.midi.note(note, down || self.theremin_notes.has(note));
     }
 
     // ---- Settings ----------------------------------------------------------
@@ -300,7 +305,7 @@ impl<'a> Piano<'a> {
         // New notes first, so a gliding sound can slide to them from the ones about to end.
         for (notes, down) in [(wanted.without(sounding), true), (sounding.without(wanted), false)] {
             for note in notes.iter() {
-                self.note(note, down, FROM_KEYS, 0);
+                self.note(note, down, FROM_HAND, 0);
                 self.midi.note(note, down);
             }
         }
@@ -324,16 +329,44 @@ impl<'a> Piano<'a> {
 
     // ---- USB-MIDI ----------------------------------------------------------
 
+    /// Ends whatever the PC holds.
+    fn let_go_usb(&mut self) {
+        self.audio.send(SynthEvent::LetGo(FROM_USB));
+        self.set_usb_pedal(false);
+        self.usb_bend = BendIn::new();
+        self.audio.send(SynthEvent::UsbBend(0));
+    }
+
     pub fn poll_midi(&mut self) {
+        let awake = self.usb.awake();
+        if awake != self.pc_awake {
+            self.pc_awake = awake;
+            if awake {
+                self.midi.start_again();
+            } else {
+                self.let_go_usb(); // it can no longer do so itself
+            }
+        }
         // With no room for more, the PC has to wait. Losing an event could leave the pedal down.
         while self.audio.has_room()
             && let Some([_, status, first, second]) = self.usb.read_midi()
         {
+            let bend = match status & 0xF0 {
+                0xB0 => self.usb_bend.controller(first, second),
+                0xE0 => Some(self.usb_bend.wheel(first, second)),
+                _ => None,
+            };
+            if let Some(up) = bend {
+                self.audio.send(SynthEvent::UsbBend(up));
+            }
             match (status & 0xF0, first) {
                 (0x90, note) if second != 0 => self.note(note, true, FROM_USB, 0),
                 (0x80 | 0x90, note) => self.note(note, false, FROM_USB, 0),
                 (0xB0, 64) => self.set_usb_pedal(second >= 64),
-                (0xB0, 120 | 123) => self.audio.send(SynthEvent::AllOff),
+                (0xB0, 121) => self.set_usb_pedal(false), // reset all controllers
+                (0xB0, 120) => self.let_go_usb(),
+                // All notes off. The mode messages after it mean the same. Never the player's own notes.
+                (0xB0, 123..=127) => self.audio.send(SynthEvent::LetGo(FROM_USB)),
                 _ => {}
             }
         }

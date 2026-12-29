@@ -89,6 +89,7 @@ pub struct Theremin {
     lifted: NoteSet,
     notes: NoteSet,
     lifted_us: u32,
+    pressed_us: u32,
     last_us: u32,
     still_for: f32,
     vibrato: f32,
@@ -107,6 +108,9 @@ impl Theremin {
     const VIBRATO_DELAY: f32 = 0.35;
     const VIBRATO_DEPTH: f32 = 180.0; // about 18 cents each way
     const TOGETHER_US: u32 = 120_000;
+    /// With a hand there, a key lifted from a chord sounds this much longer. If the rest of the chord
+    /// follows, the note never stops.
+    const LINGER_US: u32 = 50_000;
 
     pub const fn new() -> Self {
         Self {
@@ -115,6 +119,7 @@ impl Theremin {
             lifted: NoteSet::EMPTY,
             notes: NoteSet::EMPTY,
             lifted_us: 0,
+            pressed_us: 0,
             last_us: 0,
             still_for: 0.0,
             vibrato: 0.0,
@@ -132,6 +137,7 @@ impl Theremin {
             self.held.add(note);
             self.last.add(note);
             self.lifted = NoteSet::EMPTY;
+            self.pressed_us = now_us;
             return;
         }
         if !self.held.has(note) {
@@ -165,10 +171,20 @@ impl Theremin {
         if !hand.present() && self.held.is_empty() {
             self.blocked = false;
         }
+        let since_lift = now_us.wrapping_sub(self.lifted_us);
+        if since_lift > Self::TOGETHER_US {
+            self.lifted = NoteSet::EMPTY;
+        }
+        // Not after a new key: from one note to the next, the old one ends with its key.
+        let chord = self.lifted_us.wrapping_sub(self.pressed_us) > Self::TOGETHER_US;
         self.notes = if self.blocked {
             NoteSet::EMPTY
         } else if hand.present() {
-            self.last
+            let mut notes = self.last;
+            if chord && since_lift < Self::LINGER_US {
+                notes.add_all(self.lifted);
+            }
+            notes
         } else {
             self.held
         };
