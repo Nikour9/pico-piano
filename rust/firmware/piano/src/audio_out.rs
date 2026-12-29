@@ -389,6 +389,9 @@ impl<'a> Output<'a> {
         };
         // SAFETY: clears just these flags.
         self.dma.intr().write(|w| unsafe { w.bits(done) });
+        if done == BOTH {
+            self.count_late();
+        }
         // Ask the hardware which block is playing rather than counting, so a late block can
         // never leave the two sides out of step.
         usize::from(self.dma.ch(0).ch_ctrl_trig().read().busy().bit())
@@ -413,14 +416,18 @@ impl<'a> Output<'a> {
         &mut self.blocks[index].0
     }
 
+    fn count_late(&self) {
+        STATS.missed.store(STATS.missed.load(Relaxed) + 1, Relaxed);
+        STATS.least_spare.store(0, Relaxed);
+    }
+
     /// Call when `block` is filled.
     fn check_in_time(&mut self, block: usize) {
         // The hardware reads it next: everything must have been written.
         core::hint::black_box(&mut self.blocks[block]);
         // If the other block has finished meanwhile, this one was needed before it was ready.
         if self.dma.intr().read().bits() & 1 << (1 - block) != 0 {
-            STATS.missed.store(STATS.missed.load(Relaxed) + 1, Relaxed);
-            STATS.least_spare.store(0, Relaxed);
+            self.count_late();
         } else {
             STATS.least_spare.store(STATS.least_spare.load(Relaxed).min(self.left(block)), Relaxed);
         }

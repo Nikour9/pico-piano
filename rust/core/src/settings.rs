@@ -182,6 +182,7 @@ impl SaveTimer {
         self.wanted = settings;
         self.waiting = self.wanted != self.stored;
         self.changed_us = now_us;
+        self.settled = false;
     }
     pub fn due(&mut self, now_us: u32) -> bool {
         self.settled =

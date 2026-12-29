@@ -257,7 +257,10 @@ fn saves_once_the_player_has_settled() {
     assert!(t.due(now));
     t.done(false);
     assert!(!t.due(now + 2_000_000) && t.stored() == piano(70));
+    t.want(piano(83), now - 2_000_000);
+    assert!(t.due(now)); // but a note still rings
     t.want(piano(85), now);
+    assert!(!t.due(now + 999_999));
     assert!(t.due(now + 1_000_000));
     t.done(true);
     t.want(piano(90), now); // the next change waits its second again
