@@ -30,6 +30,12 @@ async function state(board) {
   const names = 'up reset sound flash bank now max missed blocks voices peak volume presses scans lost waitMax loopMax midi sensor errors restarts at pedal state kept saves room writeMax'.split(' ');
   return Object.fromEntries(names.map((n, i) => [n, /^-?[\d.]+$/.test(m[i + 1]) ? Number(m[i + 1]) : m[i + 1]]));
 }
+// How loud a note is in some audio.
+function level(audio, note) {
+  let re = 0, im = 0; const w = 2 * Math.PI * 440 * 2 ** ((note - 69) / 12) / 48000;
+  audio.forEach((x, i) => { const h = 1 - Math.cos(2 * Math.PI * i / audio.length); re += x * h * Math.cos(w * i); im += x * h * Math.sin(w * i); });
+  return Math.hypot(re, im) * 2 / audio.length;
+}
 async function select(board, sound) { for (let i = 0; i < 4 && (await state(board)).sound !== sound; i++) await board.ask('s', 5); }
 const HARMLESS = /Unimplemented peripheral (write to 0xd10|write to 0x(48|5c|7c|80|84|88|8c|98): 0x0|read from 0x74|write to 0x88: 0x3)|IC_SDA_HOLD|clkDivRestart/;
 function clean(board, allow = /^$/) {
@@ -71,7 +77,9 @@ const parts = {
     // Packet numbering starts again when the PC says so.
     for (const address of [0x81, 0x02, 0x82, 0x03, 0x83]) await answer(b, u.clearHalt(address));
     same('still talks after the PC restarts the numbering', await b.ask('v42'), 'volume 42\n');
-    u.midi = []; await b.ask('k60', 230); same('and still plays', midi(b), '90 60 100, 80 60 0');
+    // Twice, with one packet between, as a wrong start goes unnoticed after an even number.
+    midi(b); b.key(3, true); await b.go(5); await answer(b, u.clearHalt(0x83)); b.key(3, false); await b.go(20);
+    same('and still plays', midi(b), '90 39 100, 80 39 0');
     await answer(b, u.control(0, 9, 1, 0, 0)); same('and after it is set up again', await b.ask('v43'), 'volume 43\n');
     u.sleep(true); await b.go(20); u.sleep(false); await b.go(5); same('and after the PC has slept', await b.ask('v45'), 'volume 45\n');
     const resets = u.resets; b.rp.usbCtrl.resetDevice(); await b.until(() => u.resets > resets); await b.until(() => u.ready);
@@ -99,8 +107,8 @@ const parts = {
     // The pedal goes up at the end of a flood: that must not get lost either.
     await select(b, 'piano'); await b.go(50); b.usb.play(0xb0, 64, 127); await b.go(5);
     for (let i = 0; i < 600; i++) b.usb.play(0x80, i & 127, 0);
-    b.usb.play(0xb0, 64, 0); await b.go(60); await b.ask('k60', 1000);
-    s = await state(b); same('a pedal released during a flood is up', `${s.pedal} ${s.voices} ${s.missed}`, 'up 0 0');
+    b.usb.play(0xb0, 64, 0); await b.go(4); b.key(0, true); await b.go(60); await b.ask('k60', 1000);
+    s = await state(b); same('a pedal released during a flood is up, and a key pressed then sounds', `${s.pedal} ${s.voices} ${s.missed}`, 'up 1 0');
     clean(b);
   },
   // The same steps and expectations as scripts/midi_check.ps1, on the real board.
@@ -145,6 +153,8 @@ const parts = {
     await select(b, 'theremin'); await b.ask('k60', 250); midi(b);
     await b.ask('x210', 1250);
     same('theremin: hand halfway raises the last note half an octave', midi(b), `${range}, E0 127 95, 90 60 100, 80 60 0`);
+    midi(b); await b.ask('x210', 300); midi(b); b.key(24, true); await b.go(20); b.key(24, false); await b.go(20);
+    same('theremin: the note goes on when its key is pressed once more', midi(b), ''); await b.go(900); midi(b);
     await b.ask('k65', 250);
     same('theremin: a key alone plays its own note', midi(b), `${range}, E0 0 64, 90 65 100, 80 65 0`);
     await select(b, 'prisoner'); b.key(24, true); await b.ask('x210', 300); midi(b); await b.ask('s', 100);
@@ -243,6 +253,8 @@ const parts = {
     await again(16); await b.until(() => b.flashLog.length === 2); wait = b.flashLog[1][3] - from;
     await again(17); await b.go((wait - 700) / 1000); b.usb.play(0x90, 60, 100); await b.go(20); b.usb.play(0x80, 60, 0); await b.go(700);
     s = await state(b); same('and later ones too, even as a note begins', `${s.state} ${s.kept} ${s.saves} ${s.missed}`, 'ok 17/piano 3 0');
+    b.wornOut = true; await b.ask('v18'); await b.ask('m', 1200); s = await state(b);
+    same('worn-out flash is tried three times', `${s.state} ${s.kept} ${b.flashLog.length}`, 'failed 17/piano 6');
     clean(b);
   },
   async hang1() {
@@ -311,8 +323,13 @@ const parts = {
     await select(b, 'theremin'); await b.go(900); b.key(24, true); await b.go(300);
     await smooth('a held note is smooth');
     same('and in time', (await state(b)).missed, 0);
-    b.cores[1].t += 3 * 192_000; await b.go(20); // core 1 loses 3 ms
-    check('a late block is counted', (await state(b)).missed > 0);
+    b.key(24, false); await select(b, 'prisoner'); await b.go(900); b.sensor.hand = 210; await b.go(200);
+    b.key(12, true); await b.go(300); b.key(12, false); await b.go(100);
+    b.audio = []; b.record = true; b.key(24, true); await b.go(150); b.record = false;
+    const halfway = [0, 1, 2, 3, 4, 5, 6].map((i) => level(b.audio.slice(i * 960, i * 960 + 960), 60)); // the hand adds 6 to both notes
+    check('prisoner: a new note slides from the one the hand keeps', Math.max(...halfway) > 400, halfway.map(Math.round));
+    b.stall = 1.5; await b.go(20);
+    same('a late block is counted', (await state(b)).missed, 1);
     await smooth('and the sound finds back into step'); b.underruns = 0;
     clean(b);
   },
