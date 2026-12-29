@@ -131,7 +131,7 @@ build\host\tools\render\render.exe build/piano/rich.bin build/piano/demo.txt bui
 | `tests/` | PC tests, built to stop on any arithmetic overflow |
 | `tools/` | Piano sample tools and the offline renderer |
 | `data/` | Key presses recorded from the real keybed; a test checks the key map against them |
-| `docs/` | [Target piano sound](docs/piano-target.md), [fixing a speaker buzz](docs/speaker-buzz.md) |
+| `docs/` | [Board details](docs/BOARD_DETAILS.md), [target piano sound](docs/piano-target.md), [fixing a speaker buzz](docs/speaker-buzz.md) |
 
 | Flash offset | Contents |
 |---|---|
