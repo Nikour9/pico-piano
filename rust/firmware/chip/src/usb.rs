@@ -87,7 +87,7 @@ impl Usb {
         let bus =
             BUS.take().insert(UsbBusAllocator::new(UsbBus::new(registers, memory, clock, true, &mut resets)));
         let digits = SERIAL.take();
-        for (pair, byte) in digits.chunks_exact_mut(2).zip(serial_number) {
+        for (pair, byte) in digits.as_chunks_mut::<2>().0.iter_mut().zip(serial_number) {
             pair[0] = b"0123456789ABCDEF"[usize::from(byte >> 4)];
             pair[1] = b"0123456789ABCDEF"[usize::from(byte & 15)];
         }

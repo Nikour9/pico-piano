@@ -1,0 +1,48 @@
+# pico-piano in Rust
+
+The whole firmware again in Rust, next to the C++ it was ported from. It plays the same sound, sample for sample, answers
+the same console commands, reads the same saved settings and piano samples, and shows up as the same USB device.
+[How the two compare](../docs/rust-comparison.md).
+
+It runs directly on the hardware, without an operating system or async framework, as the C++ does.
+
+## Building
+Install [rustup](https://rustup.rs). It fetches the right compiler by itself, and the firmware needs nothing else: no Pico
+SDK, no Arm toolchain. The PC tools and tests also need a linker. On Windows, rustup's installer offers Microsoft's; to
+use the MinGW-w64 that the C++ version needs anyway, choose the `x86_64-pc-windows-gnu` host there.
+
+| Windows | Elsewhere, in this folder | What it does |
+|---|---|---|
+| `scripts\build.ps1 rust` | `cargo test`, `cargo firmware`, then the `uf2` tool below | Test and build |
+| `scripts\flash.ps1 rust\target\piano.uf2` | copy it to the board's `RPI-RP2` drive | Flash it |
+
+```sh
+cargo run --release -p uf2 -- target/thumbv6m-none-eabi/release/piano target/piano.uf2
+```
+
+Going back is the same step with the C++ firmware: `scripts\flash.ps1`. Neither touches the piano samples or the settings.
+
+## Checking
+The scripts that test the connected board (`midi_check.ps1`, `settings_check.ps1`) work with either version. Without a
+board:
+
+| Command | What it does |
+|---|---|
+| `cargo test` | The PC tests, stopping on any arithmetic overflow |
+| `cargo run --release -p parity 60` | Plays random music to the C++ and the Rust core and compares every sample. Needs a C++ compiler |
+| `node emulator/check.mjs b2.bin target/piano.uf2` | Runs the finished firmware on an emulated board: keys, sensor, USB, faults, restarts |
+| `node emulator/compare.mjs b2.bin a.uf2 b.uf2` | Compares what two firmwares send to the amplifier |
+
+The emulator needs Node 22, `npm ci` in `emulator/`, and `b2.bin`, the
+[RP2040's boot ROM](https://github.com/raspberrypi/pico-bootrom-rp2040/releases). It cannot judge what depends on real
+electronics: exact timing, the wiring, or Windows' own USB driver.
+
+| Folder | Contents |
+|---|---|
+| `core/` | Portable code: synth, key map, hand tracking, sensor driver, MIDI, saved settings |
+| `firmware/chip/` | Start-up, clocks, flash, watchdog and USB of the RP2040 |
+| `firmware/piano/`, `firmware/probe/` | The instrument, and the key-matrix tool |
+| `tools/` | `parity`, `render` (plays a score into a WAV) and `uf2` |
+| `emulator/` | The emulated board, based on [rp2040js](https://github.com/wokwi/rp2040js) |
+
+The tools that make the piano samples stay in Python, in [`tools/piano`](../tools/piano).

@@ -94,12 +94,11 @@ fn start_clocks(
     resets: &mut pac::RESETS,
 ) -> UsbClock {
     // Allows 64 ms for the crystal: on clone boards it is often slow to start.
-    let crystal = setup_xosc_blocking(xosc, CRYSTAL_HZ.Hz()).ok().expect("crystal");
+    let crystal = setup_xosc_blocking(xosc, CRYSTAL_HZ.Hz()).expect("crystal");
     let mut clocks = ClocksManager::new(clocks);
-    let pll_sys =
-        setup_pll_blocking(pll_sys, CRYSTAL_HZ.Hz(), PLL_CPU, &mut clocks, resets).ok().expect("PLL");
+    let pll_sys = setup_pll_blocking(pll_sys, CRYSTAL_HZ.Hz(), PLL_CPU, &mut clocks, resets).expect("PLL");
     let pll_usb =
-        setup_pll_blocking(pll_usb, CRYSTAL_HZ.Hz(), PLL_USB_48MHZ, &mut clocks, resets).ok().expect("PLL");
+        setup_pll_blocking(pll_usb, CRYSTAL_HZ.Hz(), PLL_USB_48MHZ, &mut clocks, resets).expect("PLL");
     // More voltage before more speed. The CPU still runs at 12 MHz or less.
     const VOLTS_1_15: u8 = 0b1100;
     if vreg.vreg().read().vsel().bits() < VOLTS_1_15 {
@@ -107,7 +106,7 @@ fn start_clocks(
         vreg.vreg().modify(|_, w| unsafe { w.vsel().bits(VOLTS_1_15) });
         cortex_m::asm::delay(CRYSTAL_HZ / 1000); // at least 1 ms
     }
-    clocks.init_default(&crystal, &pll_sys, &pll_usb).ok().expect("clocks");
+    clocks.init_default(&crystal, &pll_sys, &pll_usb).expect("clocks");
     // One tick per microsecond, for the timer and the watchdog.
     // SAFETY: 12 fits the divider's 9 bits.
     watchdog.tick().write(|w| unsafe { w.cycles().bits((CRYSTAL_HZ / 1_000_000) as u16).enable().set_bit() });
