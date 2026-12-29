@@ -1,7 +1,7 @@
 // Plays a score through the real synth engine and writes a WAV, so a sound can be
 // judged on the PC exactly as the instrument would produce it.
 //
-// Usage: render <organ | bank.bin> <score.txt> <out.wav> [volume]
+// Usage: render <organ | theremin | prisoner | bank.bin> <score.txt> <out.wav> [volume]
 // Score lines: "<seconds> on <note>", "<seconds> off <note>", "<seconds> pedal <0|1>",
 // "<seconds> end".
 #include <algorithm>
@@ -19,10 +19,14 @@ using pp::SynthEvent;
 using Type = SynthEvent::Type;
 
 int main(int argc, char** argv) {
-    if (argc < 4) return std::fprintf(stderr, "usage: render <organ|bank.bin> <score.txt> <out.wav> [volume]\n"), 2;
+    if (argc < 4) return std::fprintf(stderr, "usage: render <organ|theremin|prisoner|bank.bin> <score.txt> <out.wav> [volume]\n"), 2;
     pp::Synth synth;
     std::vector<std::uint32_t> bank;
-    if (std::string(argv[1]) != "organ") {
+    const std::string sound = argv[1];
+    if (sound == "theremin" || sound == "prisoner") {
+        const auto id = sound == "theremin" ? pp::Sound::Theremin : pp::Sound::Prisoner;
+        synth.handle({0, Type::SelectSound, static_cast<std::uint8_t>(id), 0});
+    } else if (sound != "organ") {
         std::ifstream in(argv[1], std::ios::binary);
         const std::string bytes((std::istreambuf_iterator<char>(in)), {});
         bank.resize(bytes.size() / 4 + 1);

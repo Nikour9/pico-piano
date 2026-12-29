@@ -5,20 +5,22 @@ controller, using a Raspberry Pi RP2040 board. Written in C++20 on the Pico SDK,
 never crackle, hang or leave a note stuck, and it must respond at once.
 
 - **49 keys, 16 notes at once**, with keys scanned 2,000 times a second
-- **Three sounds:** Piano (samples built from a string model and real hammer noise), Theremin and Organ
+- **Four sounds:** Piano (samples built from a string model and real hammer noise), Theremin, Prisoner (after the
+  Prisoner's instrument in *Outer Wilds: Echoes of the Eye*) and Organ
 - **A hand in the air as a controller:** a distance sensor is the Piano's sustain pedal and slides the
-  Theremin's notes and chords by up to an octave
+  Theremin's and Prisoner's notes and chords by up to an octave
 - **USB-MIDI both ways**, including sustain pedal and pitch bend
 - **Recovers by itself:** a watchdog covers both cores, and a missing or faulty sensor never stops the music
 
 | Measured on the board | |
 |---|---|
 | 16 piano notes at once | 32% of the audio core |
+| 16 Prisoner notes at once, with reverb | 72% of the audio core |
 | Missed audio blocks under that load | 0 |
 | Longest wait from a key event to its audio being rendered | about 1.3 ms |
 | Distance readings | 59 per second |
 
-**Status:** work in progress. Still to come: Electric Piano, Synth and Bell sounds, saved settings, and a long soak test.
+**Status:** work in progress. Still to come: saved settings and a long soak test.
 
 ## Playing it
 
@@ -26,7 +28,7 @@ never crackle, hang or leave a note stuck, and it must respond at once.
 
 | Action | Result |
 |---|---|
-| Tap | Next sound: Piano, Theremin, Organ. Each has its own chime |
+| Tap | Next sound: Piano, Theremin, Prisoner, Organ. Each has its own chime |
 | Hold, and press the top key | Volume up |
 | Hold, and press the key just below it | Volume down |
 | Hold for 1 s | Panic: silence everything |
@@ -39,6 +41,12 @@ never crackle, hang or leave a note stuck, and it must respond at once.
 - A hand without keys plays the last note or chord again. Before any key, that is middle C.
 - Holding the hand still brings in a gentle vibrato. Taking it away fades out whatever no key is holding.
 - Over USB it is the held notes plus pitch bend, with the bend range set to 12 semitones.
+
+**Prisoner**
+- The hand works as in Theremin.
+- Each new note slides from the one still held. Let go before pressing the next for a separate note.
+- The vibrato is on all the time, except with a hand in the far zone, from 36 cm outwards. Notes fade into a large room.
+- It is synthesised in code from measurements of the game's music. No audio from the game is used or included.
 
 ## Hardware
 
@@ -77,7 +85,7 @@ The RP2040 tools go into `.tools/`, which is not tracked:
 The first time, or if the board stops responding, hold BOOT while plugging it in, then run the flash script.
 
 ### The piano samples
-The piano needs its own sample bank, flashed once. Without it the instrument still works, with Theremin and Organ.
+The piano needs its own sample bank, flashed once. Without it the instrument still works, with the other three sounds.
 Building it also needs numpy and ffmpeg. Unpack the
 [FreePats Upright Piano KW](https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html) (SFZ+FLAC, CC0) into
 `.tools/samples/kw/`, then:

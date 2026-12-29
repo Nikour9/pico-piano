@@ -108,12 +108,15 @@ void every_held_key_sounds_and_bends() {
     Player p;
     CHECK(p.playing().empty());
     for (int n : {60, 64, 67}) p.key(n, true);
-    CHECK(p.playing() == notes({60, 64, 67}) && p.up() == 0);  // no hand needed
+    CHECK(p.playing() == notes({60, 64, 67}) && p.up() == 0 && !p.t.bend().steady);  // no hand needed
     for (double mm : {419.0, 435.0, 400.0, 370.0}) {  // anywhere in the far zone: exact, no vibrato
         p.hand.hold(mm, 60);
         CHECK(p.playing() == notes({60, 64, 67}) && p.up() == 0 && p.t.bend().vibrato == 0);
+        CHECK(p.t.bend().steady && Bend::unpack(p.t.bend().pack()) == p.t.bend());
     }
     p.hand.hold(210, 80);
+    p.playing();
+    CHECK(!p.t.bend().steady && Bend::unpack(p.t.bend().pack()) == p.t.bend());
     CHECK(std::abs(p.up() - 6) < 0.05);
     p.hand.hold(40, 80);
     CHECK(p.up() == 12);

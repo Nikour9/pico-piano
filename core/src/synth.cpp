@@ -9,6 +9,8 @@ namespace {
 constexpr std::int32_t kOne = 1 << 24;              // envelope and volume full scale
 constexpr std::int32_t kSilent = kOne >> 13;        // -78 dB: a fading voice may end
 constexpr std::int32_t kTablePeak = 16'000;
+constexpr std::int32_t kFullVibrato = 96;           // blocks it takes to fade in or out: 0.13 s
+constexpr std::uint32_t kChordBlocks = 60;          // 80 ms: keys pressed within this are one chord
 constexpr float kBlocksPerSecond = static_cast<float>(kSampleRate) / kBlockFrames;
 
 std::int32_t attack_step(float seconds) {
@@ -60,27 +62,36 @@ void Synth::build_tables() {
     // Mostly the fundamental with a few falling harmonics, enough for a small speaker to
     // carry the low notes. The top one stays below 17 kHz at the highest pitch.
     static constexpr Drawbar kThereminTone[] = {{1, 100}, {2, 42}, {3, 20}, {4, 9}, {5, 5}, {6, 2}, {8, 1}};
+    // Partials 3 to 6 keep these proportions on every note of the recording.
+    static constexpr Drawbar kPrisonerOvertones[] = {{3, 1000}, {4, 225}, {5, 55}, {6, 16}};
     const auto fill = [this](Table& table, const auto& tone) {
-        std::array<std::int32_t, kTableSize> sum{};
+        // Computed twice rather than stored: a table of sums would not fit the start-up stack.
+        const auto sum = [&](std::size_t i) {
+            std::int32_t total = 0;
+            for (const auto& bar : tone) total += bar.level * sine_[(i * bar.harmonic) % kTableSize];
+            return total;
+        };
         std::int32_t peak = 1;
-        for (std::size_t i = 0; i < kTableSize; ++i) {
-            for (const auto& bar : tone) sum[i] += bar.level * sine_[(i * bar.harmonic) % kTableSize];
-            peak = std::max(peak, std::abs(sum[i]));
-        }
-        for (std::size_t i = 0; i <= kTableSize; ++i) {
-            const auto scaled = static_cast<std::int64_t>(sum[i % kTableSize]) * kTablePeak / peak;
-            table[i] = static_cast<std::int16_t>(scaled);
-        }
+        for (std::size_t i = 0; i < kTableSize; ++i) peak = std::max(peak, std::abs(sum(i)));
+        for (std::size_t i = 0; i <= kTableSize; ++i)
+            table[i] = static_cast<std::int16_t>(static_cast<std::int64_t>(sum(i)) * kTablePeak / peak);
     };
     fill(organ_table_, kRegistration);
     fill(theremin_table_, kThereminTone);
+    fill(overtone_table_, kPrisonerOvertones);
 
     organ_ = {.table = organ_table_.data(), .cycles_log2 = 1, .chorus = true, .gain = 9'000,
               .attack_step = attack_step(0.004f), .decay = 32'768, .sustain = kOne,
               .release = fall_coefficient(0.12f)};
-    theremin_ = {.table = theremin_table_.data(), .cycles_log2 = 0, .chorus = false, .gain = 9'000,
+    theremin_ = {.table = theremin_table_.data(), .cycles_log2 = 0, .chorus = false, .hand = true, .gain = 9'000,
                  .attack_step = attack_step(0.04f), .decay = 32'768, .sustain = kOne,
                  .release = fall_coefficient(0.45f)};
+    // Measured from the game's recording: full in 10 ms and 2.5 dB over its steady level for
+    // a moment, then level for as long as it is held. The recording fades by 14 dB a second;
+    // this fades twice as fast, which suits the instrument better.
+    prisoner_ = {.table = sine_.data(), .cycles_log2 = 0, .chorus = false, .hand = true, .lead = true,
+                 .gain = 9'200, .attack_step = attack_step(0.010f), .decay = fall_coefficient(0.17f),
+                 .sustain = kOne / 4 * 3, .release = fall_coefficient(2.0f), .damp = fall_coefficient(0.18f)};
     chime_ = {.table = sine_.data(), .cycles_log2 = 0, .chorus = false, .gain = 12'000,
               .attack_step = attack_step(0.004f), .decay = fall_coefficient(0.5f), .sustain = 0,
               .release = fall_coefficient(0.5f)};
@@ -101,7 +112,9 @@ void Synth::handle(const SynthEvent& event) {
         case Type::AllOff:
             for (auto& v : voices_) {
                 v.holders = 0;
-                if (v.stage != Stage::Idle) v.stage = Stage::Release;
+                if (v.stage == Stage::Idle) continue;
+                v.stage = Stage::Release;
+                v.damped = true;
             }
             break;
         case Type::Chime:
@@ -114,6 +127,7 @@ void Synth::handle(const SynthEvent& event) {
             // Notes already sounding keep the sound they started with.
             if (event.value == static_cast<std::uint8_t>(Sound::Organ)) sound_ = &organ_;
             if (event.value == static_cast<std::uint8_t>(Sound::Theremin)) sound_ = &theremin_;
+            if (event.value == static_cast<std::uint8_t>(Sound::Prisoner)) sound_ = &prisoner_;
             if (event.value == static_cast<std::uint8_t>(Sound::Piano) && piano_bank_) sound_ = &piano_;
             break;
         case Type::Pedal:
@@ -128,7 +142,32 @@ void Synth::release_unheld() {
         if (v.stage != Stage::Idle && v.patch->pedal && v.holders == 0) v.stage = Stage::Release;
 }
 
+// Letting go of a lead note that a later one has replaced ends it quickly. The last note, or
+// the last chord, is left to fade.
+void Synth::release_voice(Voice& v) {
+    v.stage = Stage::Release;
+    if (!v.patch->lead) return;
+    v.damped = std::any_of(voices_.begin(), voices_.end(), [&](const Voice& other) {
+        return other.stage != Stage::Idle && other.patch == v.patch && other.holders != 0 &&
+               static_cast<std::int32_t>(other.started - v.started) > static_cast<std::int32_t>(kChordBlocks);
+    });
+}
+
+// The note a new one should slide from: the newest still held, unless both belong to the
+// same chord.
+const Synth::Voice* Synth::glide_source(const Patch& patch) const {
+    const Voice* newest = nullptr;
+    for (const auto& v : voices_) {
+        if (v.stage == Stage::Idle || v.patch != &patch || v.holders == 0) continue;
+        if (newest == nullptr || next_age_ - v.age < next_age_ - newest->age) newest = &v;
+    }
+    return newest != nullptr && block_ - newest->started > kChordBlocks ? newest : nullptr;
+}
+
 void Synth::note_on(std::uint8_t note, std::uint8_t source, const Patch& patch) {
+    if (patch.lead)
+        for (auto& v : voices_)
+            if (v.patch == &patch && v.stage == Stage::Release) v.damped = true;
     for (auto& v : voices_) {
         if (v.stage == Stage::Idle || v.note != note || v.patch != &patch) continue;
         if (patch.table == nullptr) {
@@ -141,6 +180,8 @@ void Synth::note_on(std::uint8_t note, std::uint8_t source, const Patch& patch) 
         // An organ pipe: the note simply continues, so it cannot click or double up.
         v.holders |= source;
         v.stage = Stage::Attack;
+        v.damped = false;
+        v.started = block_;
         v.age = next_age_++;
         return;
     }
@@ -150,6 +191,15 @@ void Synth::note_on(std::uint8_t note, std::uint8_t source, const Patch& patch) 
 void Synth::start_voice(Voice& v, std::uint8_t note, std::uint8_t source, const Patch& patch) {
     // A stolen organ voice carries its phase and level into the new note, which keeps the
     // waveform continuous. Any other stolen voice is cut and its last value faded out.
+    std::int32_t glide = 0;
+    std::int32_t vibrato = bend_target_.steady && source != kFromUsb ? 0 : kFullVibrato;
+    std::uint32_t phase = 0;
+    const Voice* const from = patch.lead ? glide_source(patch) : nullptr;
+    if (from != nullptr) {
+        glide = ((from->note - note) << 16) + from->glide_2;
+        phase = from->phase;
+        vibrato = from->vibrato;
+    }
     const bool continues = v.stage != Stage::Idle && v.patch == &patch && patch.table != nullptr;
     if (!continues) {
         if (v.stage != Stage::Idle) declick_ += v.last * 256;
@@ -172,7 +222,16 @@ void Synth::start_voice(Voice& v, std::uint8_t note, std::uint8_t source, const 
     }
     v.patch = &patch;
     v.age = next_age_++;
+    v.started = block_;
+    v.damped = false;
     v.stage = Stage::Attack;
+    v.glide_1 = v.glide_2 = glide;
+    v.vibrato = vibrato;
+    if (from != nullptr && !continues) {
+        // Grows out of the old note: in step with it, and without a new attack.
+        v.phase = phase;
+        v.stage = Stage::Decay;
+    }
     v.note = note;
     v.holders = source;
 }
@@ -181,7 +240,7 @@ void Synth::note_off(std::uint8_t note, std::uint8_t source) {
     for (auto& v : voices_) {
         if (v.stage == Stage::Idle || v.note != note || (v.holders & source) == 0) continue;
         v.holders = static_cast<std::uint8_t>(v.holders & ~source);
-        if (v.holders == 0 && !(pedal_ && v.patch->pedal)) v.stage = Stage::Release;
+        if (v.holders == 0 && !(pedal_ && v.patch->pedal)) release_voice(v);
     }
 }
 
@@ -219,7 +278,7 @@ std::int32_t Synth::next_level(Voice& v) {
             break;
         }
         case Stage::Release: {
-            const auto level = mul_q15(v.level, v.zone != nullptr ? v.zone->release : p.release);
+            const auto level = mul_q15(v.level, v.zone != nullptr ? v.zone->release : p.lead && v.damped ? p.damp : p.release);
             if (level >= kSilent) return level;
             break;
         }
@@ -232,9 +291,19 @@ std::int32_t Synth::next_level(Voice& v) {
 
 void Synth::render_voice(Voice& v, Bus& bus) {
     std::uint32_t next_step = v.step;
-    if (v.patch == &theremin_) {
-        if (follows_hand(v)) v.bend = bend_2_;
-        next_step = step_for((v.note << 16) + v.bend + (v.holders == kFromUsb ? 0 : sway_));
+    std::int32_t pitch = v.note << 16;
+    if (v.patch->lead) {
+        // Two stages of 31 ms: an S-shaped slide of about 0.12 s, as in the recording.
+        v.glide_1 -= v.glide_1 / 23;
+        v.glide_2 += (v.glide_1 - v.glide_2) / 23;
+    }
+    if (v.patch->hand) {
+        if (follows_hand(v)) {
+            v.bend = bend_2_;
+            v.vibrato = std::clamp(v.vibrato + (bend_target_.steady ? -1 : 1), std::int32_t{0}, kFullVibrato);
+        }
+        pitch += v.bend + v.glide_2 + (v.patch->lead ? lead_sway_ * v.vibrato / kFullVibrato : v.holders == kFromUsb ? 0 : sway_);
+        next_step = step_for(pitch);
         if (v.level == 0) v.step = next_step;
     }
     // A recording starts at full level: its own attack must not be softened.
@@ -244,6 +313,10 @@ void Synth::render_voice(Voice& v, Bus& bus) {
     }
     const std::int32_t from = mul_q15(v.level, v.patch->gain);
     v.level = next_level(v);
+    if (v.patch->lead) {
+        render_partials(v, bus, v.level, pitch, next_step);
+        return;
+    }
     const std::int32_t to = mul_q15(v.level, v.patch->gain);
     const std::int32_t slope = (to - from) / static_cast<std::int32_t>(kBlockFrames);
     if (v.zone != nullptr) render_sample(v, bus, from, slope);
@@ -307,7 +380,7 @@ std::uint32_t Synth::step_for(std::int32_t pitch) const {
 // Notes from the keys follow the hand while held. Once let go they keep their last pitch,
 // and notes from USB never follow it: they are played by the PC.
 bool Synth::follows_hand(const Voice& v) const {
-    return v.patch == &theremin_ && v.stage != Stage::Release && (v.holders & ~kFromUsb) != 0;
+    return v.patch != nullptr && v.patch->hand && v.stage != Stage::Release && (v.holders & ~kFromUsb) != 0;
 }
 
 // The sensor reports about 60 times a second. Two smoothing stages of 9 ms, and a straight
@@ -325,6 +398,61 @@ void Synth::advance_bend() {
     vibrato_ += ((bend_target_.vibrato << 8) - vibrato_) >> 4;
     vibrato_phase_ += kVibratoStep;
     sway_ = (sine_[vibrato_phase_ >> (32 - kTableBits)] * (vibrato_ >> 4)) >> 12;
+
+    // The Prisoner's vibrato: 8 Hz, 20 cents each way, on every note measured. Only a hand in
+    // the far zone fades it out, voice by voice.
+    constexpr auto kLeadStep = static_cast<std::uint32_t>(8.0f * 4294967296.0f / kBlocksPerSecond);
+    lead_sway_phase_ += kLeadStep;
+    lead_sway_ = sine_[lead_sway_phase_ >> (32 - kTableBits)] * 13'107 / kTablePeak;
+}
+
+// The Prisoner's instrument as three groups of partials: the fundamental, the second, and
+// the rest. Their levels follow the pitch as measured, note by note, between G4 and D6.
+// Below that the overtones rise instead, so a small speaker can still carry the note.
+void Synth::render_partials(Voice& v, Bus& bus, std::int32_t level, std::int32_t pitch, std::uint32_t next_step) {
+    struct Tone {
+        std::int32_t pitch;
+        std::array<std::int32_t, 3> level;  // Q12
+    };
+    static constexpr Tone kTones[] = {
+        {36 << 16, {2900, 3250, 1630}}, {48 << 16, {2900, 2580, 750}},  {60 << 16, {2580, 1630, 140}},
+        {67 << 16, {2750, 1580, 38}},   {69 << 16, {3450, 2100, 108}},  {71 << 16, {3450, 1790, 95}},
+        {72 << 16, {3870, 2050, 105}},  {74 << 16, {4340, 215, 38}},    {76 << 16, {4820, 375, 62}},
+        {79 << 16, {3870, 88, 10}},     {81 << 16, {3960, 100, 10}},    {86 << 16, {2053, 74, 6}},
+        {97 << 16, {1450, 42, 4}}};
+    pitch = std::clamp(pitch, kTones[0].pitch, std::end(kTones)[-1].pitch - 1);
+    const Tone* upper = &kTones[1];
+    while (upper->pitch <= pitch) ++upper;
+    const Tone& lower = upper[-1];
+    const std::int32_t mix = (pitch - lower.pitch) / ((upper->pitch - lower.pitch) >> 12);  // Q12
+
+    constexpr auto kFrames = static_cast<std::int32_t>(kBlockFrames);
+    const std::int32_t amp = mul_q15(level, v.patch->gain) >> 8;  // finer steps than the output, for smooth fades
+    std::array<std::int32_t, 3> now = v.tone, slope;
+    for (std::size_t i = 0; i < 3; ++i) {
+        const std::int32_t weight = lower.level[i] + (((upper->level[i] - lower.level[i]) * mix) >> 12);
+        v.tone[i] = amp * weight;
+        slope[i] = (v.tone[i] - now[i]) / kFrames;
+    }
+    const auto read = [](const Table& table, std::uint32_t phase) {
+        const std::int16_t* const p = table.data() + (phase >> (32 - kTableBits));
+        const auto frac = static_cast<std::int32_t>((phase >> (32 - kTableBits - 15)) & 0x7FFF);
+        return p[0] + (((p[1] - p[0]) * frac) >> 15);
+    };
+    std::uint32_t phase = v.phase, step = v.step;
+    const auto step_slope = static_cast<std::uint32_t>(static_cast<std::int32_t>(next_step - step) / kFrames);
+    std::int32_t value = 0;
+    for (auto& out : bus) {
+        value = (read(sine_, phase) * (now[0] >> 13) + read(sine_, phase * 2) * (now[1] >> 13) +
+                 read(overtone_table_, phase) * (now[2] >> 13)) >> 15;
+        out += value;
+        phase += step;
+        step += step_slope;
+        for (std::size_t i = 0; i < 3; ++i) now[i] += slope[i];
+    }
+    v.phase = phase;
+    v.step = next_step;
+    v.last = value;
 }
 
 // Organ chorus: the dry sound plus a copy whose delay sways by a quarter millisecond.
@@ -372,9 +500,9 @@ void Synth::master(const Bus& in, std::array<std::int16_t, kBlockFrames>& out) {
         std::int32_t x = (std::clamp(in[i], -kMixLimit, kMixLimit) * (volume >> 12)) >> 12;
         volume += volume_slope;
         hp1 += ((x << 8) - hp1) >> kHighPassShift;
-        x -= hp1 >> 8;
+        x -= (hp1 + 128) >> 8;  // to the nearest, so that silence is exactly zero
         hp2 += ((x << 8) - hp2) >> kHighPassShift;
-        x -= hp2 >> 8;
+        x -= (hp2 + 128) >> 8;
         buffer[i] = x;
         peak = std::max(peak, x < 0 ? -x : x);
     }
@@ -411,9 +539,13 @@ void Synth::master(const Bus& in, std::array<std::int16_t, kBlockFrames>& out) {
 void Synth::render(std::array<std::int16_t, kBlockFrames>& out) {
     Bus chorus{};
     Bus dry{};
+    Bus lead{};
+    ++block_;
     advance_bend();
     for (auto& v : voices_)
-        if (v.stage != Stage::Idle) render_voice(v, v.patch->chorus ? chorus : dry);
+        if (v.stage != Stage::Idle) render_voice(v, v.patch->chorus ? chorus : v.patch->lead ? lead : dry);
+    for (std::size_t i = 0; i < kBlockFrames; ++i) dry[i] += lead[i];
+    space_.process(lead, dry);
     apply_chorus(chorus);
     for (std::size_t i = 0; i < kBlockFrames; ++i) {
         dry[i] += chorus[i] + (declick_ >> 8);

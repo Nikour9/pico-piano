@@ -44,10 +44,11 @@ void note(std::uint8_t number, bool down, std::uint8_t source, std::uint32_t tim
     audio::send(down ? Type::NoteOn : Type::NoteOff, number, source, time_us);
 }
 
-// ---- Theremin ------------------------------------------------------------
+// ---- Sounds the hand plays: Theremin and Prisoner ------------------------------------------------------------
 
 pp::HandTracker g_hand;
 pp::Theremin g_theremin;
+bool hand_plays(pp::Sound sound) { return sound == pp::Sound::Theremin || sound == pp::Sound::Prisoner; }
 bool g_theremin_changed = false;  // a key moved: answer at once
 pp::NoteSet g_theremin_notes;     // sounding now
 int g_show_readings = 0;
@@ -58,11 +59,13 @@ absolute_time_t g_pretend_until;
 void sound_theremin(const pp::NoteSet& wanted) {
     if (wanted == g_theremin_notes) return;
     if (g_theremin_notes.empty()) g_midi.restate_range();
-    for (std::uint8_t n = 0; n < 128; ++n) {
-        if (wanted.has(n) == g_theremin_notes.has(n)) continue;
-        note(n, wanted.has(n), pp::kFromKeys, 0);
-        wanted.has(n) ? g_midi.note_on(n) : g_midi.note_off(n);
-    }
+    // New notes first, so a gliding sound can slide to them from the ones about to end.
+    for (const bool on : {true, false})
+        for (std::uint8_t n = 0; n < 128; ++n) {
+            if (wanted.has(n) == g_theremin_notes.has(n) || wanted.has(n) != on) continue;
+            note(n, on, pp::kFromKeys, 0);
+            on ? g_midi.note_on(n) : g_midi.note_off(n);
+        }
     g_theremin_notes = wanted;
 }
 
@@ -115,7 +118,7 @@ void poll_hand(std::uint32_t now) {
         g_pedal_by_hand = g_hand_pedal.update(g_hand);
         update_pedal();
     }
-    if (g_sound != pp::Sound::Theremin) return;
+    if (!hand_plays(g_sound)) return;
     constexpr std::uint32_t kRefreshUs = 5'000;
     if (!fresh && !g_theremin_changed && now - last_us < kRefreshUs) return;
     last_us = now;
@@ -124,7 +127,7 @@ void poll_hand(std::uint32_t now) {
 }
 
 void play_key(std::uint8_t number, bool down, std::uint32_t time_us) {
-    if (g_sound == pp::Sound::Theremin) {
+    if (hand_plays(g_sound)) {
         g_theremin.key(number, down, time_us_32());
         g_theremin_changed = true;
         // Other releases go on: they end a note begun with another sound.
@@ -135,7 +138,7 @@ void play_key(std::uint8_t number, bool down, std::uint32_t time_us) {
 }
 
 const char* sound_name() {
-    static constexpr const char* kNames[] = {"organ", "piano", "theremin"};
+    static constexpr const char* kNames[] = {"organ", "piano", "theremin", "prisoner"};
     static_assert(std::size(kNames) == static_cast<std::size_t>(pp::Sound::Count));
     return kNames[static_cast<std::size_t>(g_sound)];
 }
@@ -143,7 +146,7 @@ const char* sound_name() {
 // Each sound has its own chime, so you can tell where you are without looking.
 void select_sound(pp::Sound sound) {
     if (sound == pp::Sound::Piano && !g_has_piano) sound = pp::Sound::Organ;
-    if (g_sound == pp::Sound::Theremin && sound != g_sound) {
+    if (hand_plays(g_sound) && sound != g_sound) {
         sound_theremin({});
         g_midi.bend(pp::MidiOut::kBendCentre);
     }
@@ -153,7 +156,7 @@ void select_sound(pp::Sound sound) {
     update_pedal();
     g_sound = sound;
     audio::send(Type::SelectSound, static_cast<std::uint8_t>(sound));
-    audio::send(Type::Chime, std::array<std::uint8_t, 3>{79, 72, 84}[static_cast<std::size_t>(sound)]);
+    audio::send(Type::Chime, std::array<std::uint8_t, 4>{79, 72, 84, 91}[static_cast<std::size_t>(sound)]);
 }
 
 void next_sound() {

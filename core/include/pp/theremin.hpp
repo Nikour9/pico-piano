@@ -4,7 +4,8 @@
 //   (near). The far end of the reach is a wide zone that plays them exactly as they are.
 // - A hand without keys plays whatever was played last, a note or a chord. At first that is
 //   middle C.
-// - A hand held still gets a gentle vibrato, except in the far zone.
+// - A hand held still gets a gentle vibrato, except in the far zone. A sound with a vibrato
+//   of its own loses it there too.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -34,9 +35,10 @@ struct NoteSet {
 struct Bend {
     std::uint16_t up = 0;      // semitones, Q8
     std::uint8_t vibrato = 0;  // 255 is a quarter of a semitone each way
+    bool steady = false;       // the hand is in the far zone: no vibrato of any kind
 
-    std::uint32_t pack() const { return static_cast<std::uint32_t>(up) << 8 | vibrato; }
-    static Bend unpack(std::uint32_t v) { return {static_cast<std::uint16_t>(v >> 8), static_cast<std::uint8_t>(v)}; }
+    std::uint32_t pack() const { return (steady ? 1u << 24 : 0u) | static_cast<std::uint32_t>(up) << 8 | vibrato; }
+    static Bend unpack(std::uint32_t v) { return {static_cast<std::uint16_t>(v >> 8), static_cast<std::uint8_t>(v), (v >> 24 & 1) != 0}; }
     bool operator==(const Bend&) const = default;
 };
 
@@ -81,13 +83,17 @@ public:
         const float wanted = still_for_ > kVibratoDelay ? 1.0f : 0.0f;
         vibrato_ += std::clamp(wanted - vibrato_, -dt / 0.15f, dt / 0.6f);
 
+        // One centimetre of slack, so a hand resting on the edge does not flicker.
+        steady_ = hand.present() && hand.mm() >= (steady_ ? kPureMm - 10 : kPureMm);
+
         if (notes_.empty()) return;  // the bend stays, so notes fade at the pitch they had
         float up = 0;
         if (hand.present()) {
             constexpr float kSpan = kPureMm - HandTracker::kNearMm;
             up = std::clamp((kPureMm - hand.mm()) * (kRange / kSpan), 0.0f, kRange);
         }
-        bend_ = {static_cast<std::uint16_t>(std::lround(up * 256)), static_cast<std::uint8_t>(vibrato_ * kVibratoDepth)};
+        bend_ = {static_cast<std::uint16_t>(std::lround(up * 256)), static_cast<std::uint8_t>(vibrato_ * kVibratoDepth),
+                 steady_};
     }
 
     const NoteSet& notes() const { return notes_; }  // what should sound now
@@ -103,6 +109,7 @@ private:
     std::uint32_t lifted_us_ = 0, last_us_ = 0;
     float still_for_ = 0, vibrato_ = 0;
     bool blocked_ = false;
+    bool steady_ = false;
     Bend bend_{};
 };
 

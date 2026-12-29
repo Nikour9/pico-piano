@@ -47,6 +47,11 @@ try {
     Assert-Equal 'theremin: a chord bends together and the hand keeps it' ([Midi]::Take()) 'B0 101 0, B0 100 0, B0 6 12, B0 101 127, B0 100 127, E0 127 95, 90 60 100, 90 64 100, 90 67 100, 80 60 0, 80 64 0, 80 67 0'
     Send-Console 'x365' 1500 | Out-Null
     Assert-Equal 'theremin: the far zone returns the chord to its exact notes' ([Midi]::Take()) 'B0 101 0, B0 100 0, B0 6 12, B0 101 127, B0 100 127, E0 0 64, 90 60 100, 90 64 100, 90 67 100, 80 60 0, 80 64 0, 80 67 0'
+    Select-Sound 'prisoner'; [Midi]::Take() | Out-Null
+    Send-Console 'x210' 300 | Out-Null; Send-Console 'k71 74' 1300 | Out-Null
+    Assert-Equal 'prisoner: the hand bends two notes together' ([Midi]::Take()) 'B0 101 0, B0 100 0, B0 6 12, B0 101 127, B0 100 127, E0 127 95, 90 60 100, 90 64 100, 90 67 100, 80 60 0, 80 64 0, 80 67 0, 90 71 100, 90 74 100, 80 71 0, 80 74 0'
+    Send-Console 'x365' 1500 | Out-Null
+    Assert-Equal 'prisoner: the far zone returns the notes to their exact pitch' ([Midi]::Take()) 'B0 101 0, B0 100 0, B0 6 12, B0 101 127, B0 100 127, E0 0 64, 90 71 100, 90 74 100, 80 71 0, 80 74 0'
     Select-Sound 'piano'
 } finally { Send-Console "v$volume" | Out-Null; [Midi]::Close(); $s.Close() }
 if ($script:failed) { throw "$script:failed MIDI checks failed" }

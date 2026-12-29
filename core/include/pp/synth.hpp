@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "pp/sample_bank.hpp"
+#include "pp/space.hpp"
 #include "pp/theremin.hpp"
 
 namespace pp {
@@ -18,7 +19,7 @@ inline constexpr std::uint8_t kDefaultVolume = 50;
 // Who is holding a note. A note sounds until every holder has let go.
 enum Source : std::uint8_t { kFromKeys = 1, kFromUsb = 2, kFromTest = 4 };
 
-enum class Sound : std::uint8_t { Organ, Piano, Theremin, Count };
+enum class Sound : std::uint8_t { Organ, Piano, Theremin, Prisoner, Count };
 
 struct SynthEvent {
     enum class Type : std::uint8_t { NoteOn, NoteOff, AllOff, Chime, Volume, SelectSound, Pedal };
@@ -35,11 +36,14 @@ struct Patch {
     std::uint8_t cycles_log2 = 0;  // the table holds 2^n periods of the note
     bool chorus = false;
     bool pedal = false;  // the sustain pedal holds this sound
+    bool hand = false;   // the hand bends this sound
+    bool lead = false;   // glides from note to note, and a new note ends what still rings
     std::int32_t gain = 0;  // Q15
     std::int32_t attack_step = 0;
     std::int32_t decay = 0;
     std::int32_t sustain = 0;
     std::int32_t release = 0;
+    std::int32_t damp = 0;  // the quick release of a lead note that another has replaced
 };
 
 class Synth {
@@ -52,6 +56,7 @@ public:
     void render(std::array<std::int16_t, kBlockFrames>& out);
 
     std::size_t active_voices() const;
+    const Space& space() const { return space_; }
 
     // Loudest sample the limiter lets through: 3 dB below full scale, to spare the
     // original 1-2 W speaker.
@@ -73,6 +78,12 @@ private:
         std::int32_t last = 0;                // latest output, to hide an abrupt end
         std::int32_t level = 0;  // Q24
         std::int32_t bend = 0;   // semitones, Q16
+        std::int32_t glide_1 = 0;  // what is left of the slide from the last note, Q16
+        std::int32_t glide_2 = 0;
+        std::int32_t vibrato = 0;  // share of the lead vibrato, 0 to kFullVibrato
+        std::array<std::int32_t, 3> tone{};  // present level of each group of partials
+        std::uint32_t started = 0;           // block number
+        bool damped = false;
         std::uint32_t age = 0;
         Stage stage = Stage::Idle;
         std::uint8_t note = 0;
@@ -85,8 +96,11 @@ private:
     Voice& pick_voice();
     void start_voice(Voice& voice, std::uint8_t note, std::uint8_t source, const Patch& patch);
     void release_unheld();
+    void release_voice(Voice& voice);
+    const Voice* glide_source(const Patch& patch) const;
     static std::int32_t next_level(Voice& voice);
     static void render_table(Voice& voice, Bus& bus, std::int32_t amp, std::int32_t slope, std::uint32_t next_step);
+    void render_partials(Voice& voice, Bus& bus, std::int32_t level, std::int32_t pitch, std::uint32_t next_step);
     void render_sample(Voice& voice, Bus& bus, std::int32_t amp, std::int32_t slope) const;
     void render_voice(Voice& voice, Bus& bus);
     void advance_bend();
@@ -99,10 +113,14 @@ private:
     Table sine_{};
     Table organ_table_{};
     Table theremin_table_{};
+    Table overtone_table_{};
     Patch organ_{};
     Patch chime_{};
     Patch piano_{};
     Patch theremin_{};
+    Patch prisoner_{};
+    Space space_;
+    std::uint32_t block_ = 0;
     SampleBank piano_bank_{};
     const Patch* sound_ = &organ_;
     bool pedal_ = false;
@@ -116,6 +134,8 @@ private:
     std::int32_t vibrato_ = 0;  // Q8
     std::int32_t sway_ = 0;     // semitones, Q16
     std::uint32_t vibrato_phase_ = 0;
+    std::int32_t lead_sway_ = 0;  // semitones, Q16
+    std::uint32_t lead_sway_phase_ = 0;
 
     static constexpr std::size_t kDelaySize = 256;
     std::array<std::int32_t, kDelaySize> delay_{};
