@@ -19,6 +19,7 @@ inline constexpr std::uint8_t kDefaultVolume = 50;
 // Who is holding a note. A note sounds until every holder has let go.
 enum Source : std::uint8_t { kFromKeys = 1, kFromUsb = 2, kFromTest = 4 };
 
+// Saved in flash by number, so add new ones at the end.
 enum class Sound : std::uint8_t { Organ, Piano, Theremin, Prisoner, Count };
 
 struct SynthEvent {
@@ -56,6 +57,7 @@ public:
     void render(std::array<std::int16_t, kBlockFrames>& out);
 
     std::size_t active_voices() const;
+    bool reads_samples() const;  // a voice is playing a recording, straight from flash
     const Space& space() const { return space_; }
 
     // Loudest sample the limiter lets through: 3 dB below full scale, to spare the

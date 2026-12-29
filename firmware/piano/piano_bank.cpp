@@ -7,7 +7,8 @@
 namespace piano_bank {
 namespace {
 
-// Must match tools/piano/bank.py. The last 64 KB of the 4 MB chip are for settings.
+// Must match tools/piano/bank.py. The last 64 KB of the 4 MB chip are for settings
+// (saved_settings.cpp).
 constexpr std::uint32_t kBankOffset = 0x40000;
 constexpr std::uint32_t kBankEnd = 0x3F0000;
 

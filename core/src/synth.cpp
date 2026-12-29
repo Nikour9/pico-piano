@@ -560,4 +560,9 @@ std::size_t Synth::active_voices() const {
                                                   [](const Voice& v) { return v.stage != Stage::Idle; }));
 }
 
+bool Synth::reads_samples() const {
+    return std::any_of(voices_.begin(), voices_.end(),
+                       [](const Voice& v) { return v.stage != Stage::Idle && v.zone != nullptr; });
+}
+
 }  // namespace pp

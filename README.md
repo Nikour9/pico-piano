@@ -10,6 +10,7 @@ never crackle, hang or leave a note stuck, and it must respond at once.
 - **A hand in the air as a controller:** a distance sensor is the Piano's sustain pedal and slides the
   Theremin's and Prisoner's notes and chords by up to an octave
 - **USB-MIDI both ways**, including sustain pedal and pitch bend
+- **Remembers its volume and sound** without power, and a power cut while saving cannot lose them
 - **Recovers by itself:** a watchdog covers both cores, and a missing or faulty sensor never stops the music
 
 | Measured on the board | |
@@ -19,8 +20,11 @@ never crackle, hang or leave a note stuck, and it must respond at once.
 | Missed audio blocks under that load | 0 |
 | Longest wait from a key event to its audio being rendered | about 1.3 ms |
 | Distance readings | 59 per second |
+| Pause of the main loop for saving settings | 0.2 ms |
+| Sound back after a hang of either core, forced on purpose | about 1.3 s, with volume and sound restored |
 
-**Status:** work in progress. Still to come: saved settings and a long soak test.
+**Status:** all four sounds, hand control and saved settings work. Still to be tested on the board: unplugging the sensor
+while playing, and a run of several hours.
 
 ## Playing it
 
@@ -32,6 +36,9 @@ never crackle, hang or leave a note stuck, and it must respond at once.
 | Hold, and press the top key | Volume up |
 | Hold, and press the key just below it | Volume down |
 | Hold for 1 s | Panic: silence everything |
+
+Volume and sound are saved one second after you last change them, once no piano note is sounding. After a volume of
+less than 10, the next start is at 10, so the instrument never seems dead.
 
 **Piano.** A hand closer than 25 cm holds the sustain pedal down. It comes up beyond 30 cm, or when the hand leaves.
 
@@ -79,6 +86,7 @@ The RP2040 tools go into `.tools/`, which is not tracked:
 | `scripts\build.ps1 firmware` | Build the firmware |
 | `scripts\flash.ps1` | Flash it over USB, no BOOT button needed |
 | `scripts\midi_check.ps1` | Test keys, pedal, theremin and USB-MIDI on the connected board |
+| `scripts\settings_check.ps1` | Test on the board that volume and sound survive restarts and hangs of either core |
 | `scripts\buzz_test.ps1` | Play test chords from the PC to locate a buzz |
 | `scripts\serial.ps1 -Send i` | Send a console command and print the reply |
 
@@ -111,11 +119,13 @@ build\host\tools\render\render.exe build/piano/rich.bin build/piano/demo.txt bui
 - **Everything runs from RAM**, with no heap use after start-up. Only the piano samples are read from flash.
 - **The sensor driver never waits.** It is one coroutine that starts each transfer and returns, and it resets the bus and
   retries after a fault.
+- **Saving never disturbs the sound.** The flash cannot be read while it is written, so a save waits until the audio core
+  confirms that it is playing no recording. It takes about 0.2 ms. The slow erasing happens only at power-on.
 - **MIDI out sends the difference** between what should sound and what the PC was told, so a stalled PC cannot leave a note stuck.
 
 | Folder | Contents |
 |---|---|
-| `core/` | Portable code: synth, key map, hand tracking, sensor driver, MIDI. Tested on the PC |
+| `core/` | Portable code: synth, key map, hand tracking, sensor driver, MIDI, saved settings. Tested on the PC |
 | `firmware/piano/` | The instrument |
 | `firmware/probe/` | A tool that records key contacts, used to work out the key matrix |
 | `tests/` | PC tests, built to stop on any arithmetic overflow |
@@ -127,7 +137,7 @@ build\host\tools\render\render.exe build/piano/rich.bin build/piano/demo.txt bui
 |---|---|
 | 0 | Firmware |
 | 256 KB | Piano sample bank, up to 3.7 MB, checked by CRC at every start |
-| 4032 KB | Reserved for settings (64 KB) |
+| 4032 KB | Settings: a log of 16-byte records with checksums (64 KB) |
 
 ### Console
 The board also shows up as a serial port. Send these with `scripts\serial.ps1 -Send <command>`.
@@ -138,8 +148,12 @@ The board also shows up as a serial port. Send these with `scripts\serial.ps1 -S
 | `r` | Reset peak figures | `d100` | Print 100 sensor readings |
 | `v0` to `v100` | Volume | `x210` | Pretend a hand is at 210 mm for 1 s |
 | `k60 64 67` | Press those keys briefly | `p` | Panic |
-| `s` | Next sound | `W` | Hang on purpose, to test the watchdog |
+| `s` | Next sound | `W` | Hang the main loop on purpose, to test the watchdog |
 | `h1`, `h0` | Sustain pedal down, up | `B` | Bootloader |
+| `m` | Remember this volume and sound | `R` | Restart |
+| `A` | Hang the audio core on purpose, likewise | | |
+
+Changes made from the console last until the next start, unless you send `m`.
 
 The key-matrix probe (`scripts\flash.ps1 probe`) has its own: `i` status, `d` dump presses, `c` clear, `z` ignore contacts
 closed right now, `B` bootloader.

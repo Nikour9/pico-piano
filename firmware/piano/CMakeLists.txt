@@ -1,4 +1,4 @@
-add_executable(piano main.cpp audio_out.cpp key_scanner.cpp hand_sensor.cpp piano_bank.cpp usb_descriptors.cpp)
+add_executable(piano main.cpp audio_out.cpp key_scanner.cpp hand_sensor.cpp piano_bank.cpp saved_settings.cpp usb_descriptors.cpp)
 pico_generate_pio_header(piano ${CMAKE_CURRENT_LIST_DIR}/i2s.pio)
 target_include_directories(piano PRIVATE ${CMAKE_CURRENT_LIST_DIR})  # tusb_config.h
 target_link_libraries(piano PRIVATE

@@ -29,6 +29,11 @@ alignas(1u << kRingBits) std::uint32_t g_blocks[2][pp::kBlockFrames];
 pp::SpscQueue<pp::SynthEvent, 128> g_events;
 std::atomic<bool> g_lost_event{false};
 std::atomic<std::uint32_t> g_bend{0};
+std::uint32_t g_sent = 0;                   // events queued, counted by core 0
+std::uint32_t g_taken = 0;                  // and taken out, by core 1
+std::atomic<std::uint32_t> g_finished{0};   // g_taken after the block that used them
+std::atomic<bool> g_reads_samples{false};
+std::atomic<bool> g_freeze{false};
 pp::Synth g_synth;
 std::uint32_t g_stack[1024];
 
@@ -72,6 +77,7 @@ void raise(std::atomic<std::uint32_t>& peak, std::uint32_t value) {
 }
 
 void render(std::uint32_t* block) {
+    while (g_freeze.load(std::memory_order_relaxed)) tight_loop_contents();
     const std::uint32_t begin = systick_hw->cvr;
     if (stats.reset_peaks.load(std::memory_order_relaxed)) {
         stats.max_cycles = 0;
@@ -84,6 +90,7 @@ void render(std::uint32_t* block) {
     while (g_events.pop(event)) {
         if (event.time_us != 0) raise(stats.max_wait_us, time_us_32() - event.time_us);
         g_synth.handle(event);
+        ++g_taken;
     }
     if (g_lost_event.load(std::memory_order_acquire)) {
         g_lost_event.store(false, std::memory_order_release);
@@ -106,6 +113,8 @@ void render(std::uint32_t* block) {
     raise(stats.max_cycles, cycles);
     raise(stats.peak, static_cast<std::uint32_t>(peak));
     stats.voices.store(g_synth.active_voices(), std::memory_order_relaxed);
+    g_reads_samples.store(g_synth.reads_samples(), std::memory_order_relaxed);
+    g_finished.store(g_taken, std::memory_order_release);  // last: vouches for the line above
     stats.blocks.store(stats.blocks.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
@@ -138,8 +147,15 @@ void start(const pp::SampleBank& piano) {
 }
 
 void send(pp::SynthEvent::Type type, std::uint8_t value, std::uint8_t source, std::uint32_t time_us) {
-    if (!g_events.push({time_us, type, value, source})) g_lost_event.store(true, std::memory_order_release);
+    if (g_events.push({time_us, type, value, source})) ++g_sent;
+    else g_lost_event.store(true, std::memory_order_release);
 }
+
+bool flash_is_free() {
+    return g_finished.load(std::memory_order_acquire) == g_sent && !g_reads_samples.load(std::memory_order_relaxed);
+}
+
+void freeze_for_test() { g_freeze.store(true, std::memory_order_relaxed); }
 
 void set_bend(pp::Bend bend) { g_bend.store(bend.pack(), std::memory_order_relaxed); }
 

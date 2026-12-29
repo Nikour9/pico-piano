@@ -31,6 +31,13 @@ void start(const pp::SampleBank& piano);
 void send(pp::SynthEvent::Type type, std::uint8_t value = 0, std::uint8_t source = 0,
           std::uint32_t time_us = 0);
 
+// True if core 1 has carried out every event sent so far and is playing no recording. It
+// then leaves the flash alone until the next send(), so core 0 may write to it.
+bool flash_is_free();
+
+// Hangs core 1 for good, to test that the watchdog notices.
+void freeze_for_test();
+
 // The theremin notes follow the newest bend. Set it before starting a note.
 void set_bend(pp::Bend bend);
 

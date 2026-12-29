@@ -1,4 +1,5 @@
 // Core 0: keys, button, USB-MIDI, console, watchdog. Core 1 is all audio.
+#include <algorithm>
 #include <array>
 #include <cstdarg>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include "pp/hand_tracker.hpp"
 #include "pp/midi_out.hpp"
 #include "pp/theremin.hpp"
+#include "saved_settings.hpp"
 #include "tusb.h"
 
 namespace {
@@ -29,6 +31,7 @@ using Type = SynthEvent::Type;
 constexpr std::uint32_t kWatchdogMs = 500;
 constexpr std::uint32_t kAudioStallUs = 100'000;
 constexpr std::uint32_t kAudioStallMark = 0xA0D10BAD;
+constexpr int kQuietestStart = 10;
 
 pp::MidiOut g_midi;
 pp::Button g_button;
@@ -37,6 +40,7 @@ std::uint32_t g_max_loop_us = 0;
 std::uint32_t g_key_presses = 0;
 int g_volume = pp::kDefaultVolume;
 pp::Sound g_sound = pp::Sound::Organ;
+pp::Settings g_chosen;  // set on the instrument itself, and remembered
 bool g_has_piano = false;
 std::uint32_t g_bank_check_us = 0;
 
@@ -44,7 +48,7 @@ void note(std::uint8_t number, bool down, std::uint8_t source, std::uint32_t tim
     audio::send(down ? Type::NoteOn : Type::NoteOff, number, source, time_us);
 }
 
-// ---- Sounds the hand plays: Theremin and Prisoner ------------------------------------------------------------
+// ---- Sounds the hand plays: Theremin and Prisoner --------------------------
 
 pp::HandTracker g_hand;
 pp::Theremin g_theremin;
@@ -137,10 +141,10 @@ void play_key(std::uint8_t number, bool down, std::uint32_t time_us) {
     down ? g_midi.note_on(number) : g_midi.note_off(number);
 }
 
-const char* sound_name() {
+const char* sound_name(pp::Sound sound = g_sound) {
     static constexpr const char* kNames[] = {"organ", "piano", "theremin", "prisoner"};
     static_assert(std::size(kNames) == static_cast<std::size_t>(pp::Sound::Count));
-    return kNames[static_cast<std::size_t>(g_sound)];
+    return kNames[static_cast<std::size_t>(sound)];
 }
 
 // Each sound has its own chime, so you can tell where you are without looking.
@@ -183,6 +187,17 @@ void set_volume(int volume) {
     audio::send(Type::Volume, static_cast<std::uint8_t>(g_volume));
 }
 
+// Only what the player sets with the button and keys is remembered. The console, used by
+// the test scripts, changes things until the next start.
+void remember_volume() {
+    g_chosen.volume = static_cast<std::uint8_t>(g_volume);
+    saved_settings::remember(g_chosen, time_us_32());
+}
+void remember_sound() {
+    g_chosen.sound = g_sound;
+    saved_settings::remember(g_chosen, time_us_32());
+}
+
 // Keys pressed while GP13 is held change settings instead of playing.
 void shift_key(std::uint8_t number) {
     constexpr std::uint8_t kTopKey = pp::board::kLowestNote + pp::board::kKeyCount - 1;
@@ -190,6 +205,7 @@ void shift_key(std::uint8_t number) {
     if (number == kTopKey) set_volume(g_volume + kVolumeStep);
     else if (number == kTopKey - 1) set_volume(g_volume - kVolumeStep);
     else return;
+    remember_volume();
     audio::send(Type::Chime, 72);  // lets you hear the new level
 }
 
@@ -261,6 +277,9 @@ void print_status() {
     const auto hand = hand_sensor::health();
     print("hand sensor=%s errors=%lu restarts=%lu at=%dmm pedal=%s\n", hand.ready ? "ok" : "missing", hand.errors, hand.restarts,
           g_hand.present() ? static_cast<int>(g_hand.mm()) : -1, g_pedal_down ? "down" : "up");
+    const auto kept = saved_settings::status();
+    print("settings state=%s kept=%d/%s saves=%lu room=%lu write_max=%luus\n", kept.state, kept.stored.volume,
+          sound_name(kept.stored.sound), kept.saves, kept.room, kept.write_max_us);
 }
 
 void run_command(const char* line) {
@@ -301,8 +320,11 @@ void run_command(const char* line) {
             g_pretend_until = make_timeout_time_ms(1000);
             print("pretend hand at %d mm for 1 s\n", value);
             break;
+        case 'm': remember_volume(); remember_sound(); print("will remember %d %s\n", g_volume, sound_name()); break;
+        case 'R': print("restarting\n"); tud_task(); watchdog_reboot(0, 0, 50); while (true) tud_task();
         case 'p': panic(); print("panic\n"); break;
         case 'W': print("hanging core 0\n"); while (true) tight_loop_contents();
+        case 'A': print("hanging the audio core\n"); audio::freeze_for_test(); break;
         case 'B': watchdog_disable(); reset_usb_boot(0, 0); break;
         default: break;
     }
@@ -373,8 +395,11 @@ int main() {
     const pp::SampleBank bank = piano_bank::open_checked();
     g_bank_check_us = time_us_32() - check_start;
     g_has_piano = static_cast<bool>(bank);
+    g_chosen = saved_settings::open(piano_bank::flash_bytes());
     audio::start(bank);
-    select_sound(pp::Sound::Piano);
+    // Never silent at power-on, or the instrument would seem broken.
+    set_volume(std::max<int>(g_chosen.volume, kQuietestStart));
+    select_sound(g_chosen.sound);
     watchdog_enable(kWatchdogMs, true);
 
     std::uint32_t last_us = time_us_32();
@@ -386,7 +411,7 @@ int main() {
         keys::KeyEvent event;
         while (keys::pop(event)) on_key(event);
         switch (g_button.update(!gpio_get(pp::board::kButtonPin), now)) {
-            case pp::ButtonEvent::Tap: next_sound(); break;
+            case pp::ButtonEvent::Tap: next_sound(); remember_sound(); break;
             case pp::ButtonEvent::Hold: panic(); break;
             case pp::ButtonEvent::None: break;
         }
@@ -394,6 +419,7 @@ int main() {
         poll_midi_in();
         g_midi.flush([](const std::uint8_t(&packet)[4]) { return tud_midi_packet_write(packet); });
         poll_console();
+        saved_settings::poll(now);
         tud_task();
         feed_watchdog(now);
     }
