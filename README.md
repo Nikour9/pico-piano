@@ -1,4 +1,9 @@
-# pico-piano
+# pico-piano, the original C++ version
+
+> [!NOTE]
+> This branch keeps the firmware as it was before it was rewritten in Rust. It works, but is no longer developed.
+> The current version is on [`main`](https://github.com/Nikour9/pico-piano), which also says
+> [what is different](https://github.com/Nikour9/pico-piano/blob/main/docs/rust-comparison.md).
 
 New firmware that turns the keyboard of a 1980s Casio MT-68 into a standalone instrument and USB-MIDI
 controller, using a Raspberry Pi RP2040 board. Written in C++20 on the Pico SDK, with two goals: it must
