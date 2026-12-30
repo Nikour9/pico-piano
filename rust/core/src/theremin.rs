@@ -129,6 +129,7 @@ impl Theremin {
         }
     }
 
+    /// `now_us` must not be later than that of the next `update`.
     pub fn key(&mut self, note: u8, down: bool, now_us: u32) {
         if down {
             if self.held.is_empty() {
@@ -159,6 +160,7 @@ impl Theremin {
     }
     pub fn release_keys(&mut self) {
         self.held = NoteSet::EMPTY;
+        self.lifted = NoteSet::EMPTY;
     }
     /// Silent until the hand has left and every key is up.
     pub fn panic(&mut self) {

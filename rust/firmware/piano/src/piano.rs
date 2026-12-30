@@ -165,7 +165,8 @@ impl<'a> Piano<'a> {
 
     pub fn play_key(&mut self, note: u8, down: bool, time_us: u32) {
         if self.sound.follows_hand() {
-            self.theremin.key(note, down, time::now_us());
+            // The time of the main loop, as for `update`: a later one would be in its future.
+            self.theremin.key(note, down, self.now_us);
             self.theremin_changed = true;
             if down {
                 return;

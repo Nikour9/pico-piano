@@ -166,6 +166,11 @@ const parts = {
   async midi4() {
     const b = await start(), range = 'B0 101 0, B0 100 0, B0 6 12, B0 101 127, B0 100 127';
     await select(b, 'prisoner'); midi(b);
+    // Fingers never lift together. No note stops or starts, and the hand keeps all three.
+    b.sensor.hand = 390; await b.go(300); for (const k of [24, 28, 31]) b.key(k, true); await b.go(300); midi(b);
+    for (const k of [28, 24, 31]) { b.key(k, false); await b.go(23); } await b.go(300);
+    same('prisoner: a chord lifted unevenly under a hand goes on whole', midi(b), '');
+    b.sensor.hand = 0; await b.go(300); same('and ends with the hand', midi(b), '80 60 0, 80 64 0, 80 67 0');
     await b.ask('x210', 100); await b.ask('k60 64 67', 1200);
     same('prisoner: a chord bends together and the hand keeps it', midi(b), `${range}, E0 127 95, 90 60 100, 90 64 100, 90 67 100, 80 60 0, 80 64 0, 80 67 0`);
     await b.ask('x365', 1250);
