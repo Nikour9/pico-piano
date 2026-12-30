@@ -1,8 +1,8 @@
 # pico-piano in Rust
 
-The whole firmware in Rust, next to the C++ it was ported from and by now ahead of it: quicker, with twice as many notes
-at once and fewer faults. Ordinary playing still sounds the same, sample for sample. It reads the same saved settings and
-piano samples and shows up as the same USB device. [What is different](../docs/rust-comparison.md).
+The firmware of [pico-piano](../README.md). It was ported from the original C++ and has since moved ahead: it is quicker, plays
+twice as many notes at once and has fewer faults. Ordinary playing still sounds the same, sample for sample. It reads the
+same saved settings and piano samples and shows up as the same USB device. [What is different](../docs/rust-comparison.md).
 
 It runs directly on the hardware, without an operating system or async framework, as the C++ does.
 
@@ -20,7 +20,7 @@ use the MinGW-w64 that the C++ version needs anyway, choose the `x86_64-pc-windo
 cargo run --release -p uf2 -- target/thumbv6m-none-eabi/release/piano target/piano.uf2
 ```
 
-Going back is the same step with the C++ firmware: `scripts\flash.ps1`. Neither touches the piano samples or the settings.
+Going back is the same step with the [C++ firmware](../README.md#the-original-c-version), once built: `scripts\flash.ps1`. Neither touches the piano samples or the settings.
 
 ## Checking
 The scripts that test the connected board (`midi_check.ps1`, `settings_check.ps1`) work with either version. Without a

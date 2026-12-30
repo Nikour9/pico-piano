@@ -1,30 +1,35 @@
 # pico-piano
 
 New firmware that turns the keyboard of a 1980s Casio MT-68 into a standalone instrument and USB-MIDI
-controller, using a Raspberry Pi RP2040 board. Written in C++20 on the Pico SDK, with two goals: it must
+controller, using a Raspberry Pi RP2040 board. Written in Rust, directly on the hardware, with two goals: it must
 never crackle, hang or leave a note stuck, and it must respond at once.
 
-- **49 keys, 16 notes at once**, with keys scanned 2,000 times a second
+- **49 keys, 32 notes at once**, with keys scanned 4,000 times a second
 - **Four sounds:** Piano (samples built from a string model and real hammer noise), Theremin, Prisoner (after the
   Prisoner's instrument in *Outer Wilds: Echoes of the Eye*) and Organ
 - **A hand in the air as a controller:** a distance sensor is the Piano's sustain pedal and slides the
   Theremin's and Prisoner's notes and chords by up to an octave
-- **USB-MIDI both ways**, including sustain pedal and pitch bend
+- **USB-MIDI both ways**, including sustain pedal, pitch bend and, for piano notes from the PC, how hard they are played
 - **Remembers its volume and sound** without power, and a power cut while saving cannot lose them
-- **Recovers by itself:** a watchdog covers both cores, and a missing or faulty sensor never stops the music
+- **Recovers by itself:** a watchdog covers both cores, a crash restarts the board at once and leaves a record, and a missing
+  or faulty sensor never stops the music
 
 | Measured on the board | |
 |---|---|
-| 16 piano notes at once | 32% of the audio core |
-| 16 Prisoner notes at once, with reverb | 72% of the audio core |
+| 32 piano notes started at once | 40% of the audio core |
+| 32 Prisoner notes started at once, with reverb | 61% of the audio core |
 | Missed audio blocks under that load | 0 |
 | Longest wait from a key event to its audio being rendered | about 1.3 ms |
 | Distance readings | 59 per second |
 | Pause of the main loop for saving settings | 0.2 ms |
-| Sound back after a hang of either core, forced on purpose | about 1.3 s, with volume and sound restored |
+| Sound back after a hang of either core, forced on purpose | about 0.8 s, with volume and sound restored |
+
+On the emulated board, a key was heard 1.7 ms after it closed on average, and 2.6 ms at most.
 
 **Status:** all four sounds, hand control and saved settings work. Still to be tested on the board: unplugging the sensor
-while playing, and a run of several hours.
+while playing, a run of several hours, and MIDI notes played right after plugging in, before a program on the PC listens.
+
+The firmware began in C++ and was then rewritten in Rust. The [original](#the-original-c-version) has its own branch.
 
 ## Playing it
 
@@ -36,6 +41,8 @@ while playing, and a run of several hours.
 | Hold, and press the top key | Volume up |
 | Hold, and press the key just below it | Volume down |
 | Hold for 1 s | Panic: silence everything |
+
+All other keys keep playing while the button is held.
 
 Volume and sound are saved one second after you last change them, once no piano note is sounding. After a volume of
 less than 10, the next start is at 10, so the instrument never seems dead.
@@ -69,29 +76,22 @@ The keys have one contact each, so they cannot sense how hard they are pressed.
 
 ## Building
 
-The scripts are for Windows PowerShell. You need Git, CMake, Ninja, Python 3 and a recent MinGW-w64 `g++` on the PATH.
-The RP2040 tools go into `.tools/`, which is not tracked:
-
-1. Get the Pico SDK with TinyUSB:
-   ```powershell
-   git clone --branch 2.3.1 --depth 1 https://github.com/raspberrypi/pico-sdk .tools/pico-sdk
-   git -C .tools/pico-sdk submodule update --init --depth 1 lib/tinyusb
-   ```
-2. Unpack the [Arm GNU Toolchain](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads) 14.2.rel1
-   (`arm-none-eabi`) into `.tools/arm`, so that `.tools/arm/bin/arm-none-eabi-gcc.exe` exists.
+The scripts are for Windows PowerShell. You need Git and [rustup](https://rustup.rs), which fetches the right Rust compiler by
+itself. [More on this](rust/README.md#building), also for other systems.
 
 | Command | What it does |
 |---|---|
-| `scripts\build.ps1 host` | Build and run the PC tests |
-| `scripts\build.ps1 firmware` | Build the firmware |
-| `scripts\build.ps1 rust` | Test and build the [Rust version](rust/README.md) |
-| `scripts\flash.ps1` | Flash it over USB, no BOOT button needed |
+| `scripts\build.ps1 rust` | Run the PC tests and build the firmware |
+| `scripts\flash.ps1 rust\target\piano.uf2` | Flash it over USB, no BOOT button needed |
 | `scripts\midi_check.ps1` | Test keys, pedal, theremin and USB-MIDI on the connected board |
 | `scripts\settings_check.ps1` | Test on the board that volume and sound survive restarts and hangs of either core |
 | `scripts\buzz_test.ps1` | Play test chords from the PC to locate a buzz |
 | `scripts\serial.ps1 -Send i` | Send a console command and print the reply |
 
-The first time, or if the board stops responding, hold BOOT while plugging it in, then run the flash script.
+The first time, or if the board stops responding, hold BOOT while plugging it in, then run the flash script. Name the file
+when flashing: without one, `flash.ps1` looks for the C++ version.
+
+The firmware can also be tested [without a board](rust/README.md#checking), on an emulated one.
 
 ### The piano samples
 The piano needs its own sample bank, flashed once. Without it the instrument still works, with the other three sounds.
@@ -105,40 +105,40 @@ scripts\flash.ps1 build\piano\rich.uf2
 ```
 
 `tools/piano/recipes/` holds the variants that were compared; `rich` was picked by ear. `tools/piano/measure.py` compares
-a bank with the [target sound](docs/piano-target.md), and `tools/render` plays a score through the real synth engine into
-a WAV, so a sound can be judged on the PC:
+a bank with the [target sound](docs/piano-target.md), and `rust/tools/render` plays a score through the real synth engine
+into a WAV, so a sound can be judged on the PC:
 
 ```powershell
 python tools/piano/demo_score.py build/piano/demo.txt
-build\host\tools\render\render.exe build/piano/rich.bin build/piano/demo.txt build/piano/demo.wav 55
+cd rust
+cargo run --release -p render -- ../build/piano/rich.bin ../build/piano/demo.txt ../build/piano/demo.wav 55
 ```
 
 ## How it works
 
 - **Core 1 only renders audio**, at 48 kHz in blocks of 64 samples. Two DMA channels feed the I2S output without interrupts.
+  It starts each block as late as its load allows, so it hears the newest keys. The innermost loops are in assembly.
 - **Core 0 does everything else:** keys, button, sensor, USB, console and watchdog. The cores talk through a lock-free queue.
-- **Everything runs from RAM**, with no heap use after start-up. Only the piano samples are read from flash.
-- **The sensor driver never waits.** It is one coroutine that starts each transfer and returns, and it resets the bus and
-  retries after a fault.
+- **Everything runs from RAM**, without a heap. Only the piano samples are read from flash.
+- **The sensor driver never waits.** It is one `async` function that starts each transfer and returns, and it resets the bus
+  and retries after a fault.
 - **Saving never disturbs the sound.** The flash cannot be read while it is written, so a save waits until the audio core
   confirms that it is playing no recording. It takes about 0.2 ms. The slow erasing happens only at power-on.
 - **MIDI out sends the difference** between what should sound and what the PC was told, so a stalled PC cannot leave a note stuck.
 
 | Folder | Contents |
 |---|---|
-| `core/` | Portable code: synth, key map, hand tracking, sensor driver, MIDI, saved settings. Tested on the PC |
-| `firmware/piano/` | The instrument |
-| `firmware/probe/` | A tool that records key contacts, used to work out the key matrix |
-| `tests/` | PC tests, built to stop on any arithmetic overflow |
-| `tools/` | Piano sample tools and the offline renderer |
+| `rust/` | [The firmware](rust/README.md), its tests and tools, and the emulated board |
+| `scripts/` | Building, flashing and testing on Windows |
+| `tools/piano/` | The tools that make the piano samples, in Python |
 | `data/` | Key presses recorded from the real keybed; a test checks the key map against them |
-| `rust/` | [The whole firmware again in Rust](rust/README.md), by now ahead of the original |
 | `docs/` | [Rust against C++](docs/rust-comparison.md), [target piano sound](docs/piano-target.md), [fixing a speaker buzz](docs/speaker-buzz.md) |
+| `core/`, `firmware/`, `tests/`, `tools/render/` | The original C++ version |
 
 | Flash offset | Contents |
 |---|---|
 | 0 | Firmware |
-| 256 KB | Piano sample bank, up to 3.7 MB, checked by CRC at every start |
+| 256 KB | Piano sample bank, up to 3.7 MB, checked by CRC at every start while everything else already runs |
 | 4032 KB | Settings: a log of 16-byte records with checksums (64 KB) |
 
 ### Console
@@ -146,7 +146,7 @@ The board also shows up as a serial port. Send these with `scripts\serial.ps1 -S
 
 | Command | What it does | Command | What it does |
 |---|---|---|---|
-| `i` | Status | `l` | Load test: 16 notes for 1 s |
+| `i` | Status, and where the last crash was | `l` | Load test: 32 notes for 1 s |
 | `r` | Reset peak figures | `d100` | Print 100 sensor readings |
 | `v0` to `v100` | Volume | `x210` | Pretend a hand is at 210 mm for 1 s |
 | `k60 64 67` | Press those keys briefly | `p` | Panic |
@@ -155,10 +155,18 @@ The board also shows up as a serial port. Send these with `scripts\serial.ps1 -S
 | `m` | Remember this volume and sound | `R` | Restart |
 | `A` | Hang the audio core on purpose, likewise | | |
 
-Changes made from the console last until the next start, unless you send `m`.
+Changes made from the console last until the next start, unless you send `m`. `W`, `A`, `B` and `R` must stand alone on their line.
 
-The key-matrix probe (`scripts\flash.ps1 probe`) has its own: `i` status, `d` dump presses, `c` clear, `z` ignore contacts
+The key-matrix probe (`scripts\flash.ps1 rust\target\probe.uf2`) has its own: `i` status, `d` dump presses, `c` clear, `z` ignore contacts
 closed right now, `B` bootloader.
+
+## The original C++ version
+The branch [`cpp-original`](https://github.com/Nikour9/pico-piano/tree/cpp-original) holds the firmware as it was before Rust, with
+instructions for building it. It works and is no longer developed. [What is different](docs/rust-comparison.md).
+
+Its sources are also kept here, because one test plays the same music to both versions and compares every sample.
+`scripts\build.ps1 firmware` builds it and `scripts\flash.ps1` flashes it. Neither version touches the piano samples or the
+settings of the other.
 
 ## Licence
 [MIT](LICENSE). The distance sensor's start-up sequence keeps its original terms, in
@@ -168,6 +176,9 @@ closed right now, `B` bootloader.
 - Hammer noise in the piano samples: [FreePats](https://freepats.zenvoid.org/) Upright Piano KW, CC0.
 - VL53L0X start-up sequence: STMicroelectronics' API, as published in
   [Pololu's VL53L0X library](https://github.com/pololu/vl53l0x-arduino).
-- [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) and [TinyUSB](https://github.com/hathach/tinyusb).
+- [rp-hal](https://github.com/rp-rs/rp-hal) and [usb-device](https://github.com/rust-embedded-community/usb-device) for the RP2040 in
+  Rust, and [rp2040js](https://github.com/wokwi/rp2040js) for the emulated board.
+- For the C++ version, the [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) and
+  [TinyUSB](https://github.com/hathach/tinyusb).
 
 The USB ID 1209:0001 is a [pid.codes](https://pid.codes/) test ID. It is fine for a one-off, but a product needs its own.

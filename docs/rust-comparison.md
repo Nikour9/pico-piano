@@ -1,7 +1,8 @@
 # The Rust version against the C++ one
 
-The firmware exists twice: the original in C++, and [`rust/`](../rust), which began as an exact port and has since moved
-on. This says what is different, and why.
+The firmware exists twice: the original in C++, in the branch
+[`cpp-original`](https://github.com/Nikour9/pico-piano/tree/cpp-original), and the current one in [`rust/`](../rust), which began as an
+exact port and has since moved on. This says what is different, and why.
 
 **In short:** a key is heard sooner, twice as many notes can sound at once for about the same work, and the faults found
 in a thorough review are fixed in the Rust version only. Ordinary playing still sounds the same, sample for sample. The

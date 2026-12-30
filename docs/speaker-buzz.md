@@ -34,6 +34,6 @@ After each step, run `scripts\buzz_test.ps1` again and compare sounds 2 to 5.
       try a different USB cable or port.
 
 ## Fallback in code
-Raise the high-pass filter in `core/src/synth.cpp` (`Synth::master`, about 90 Hz now) so the
+Raise the high-pass filter (`filter` in `rust/core/src/loops/`, both `plain.rs` and `thumb.rs`, about 90 Hz now) so the
 speaker gets less bass. This hides the problem rather than fixing it, and the lowest octave
 will sound thinner.
