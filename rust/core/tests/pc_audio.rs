@@ -169,6 +169,17 @@ fn a_new_stream_is_no_fault_but_a_break_is() {
     }
     assert_eq!(r.player.gaps(), gaps);
     assert!(r.player.delay() > before && r.player.delay() < before + 260, "{}", r.player.delay());
+    // The next stream gets a fresh start, and pauses that nothing could cover do not lengthen the queue.
+    r.pc.pause(20.0);
+    r.run(0.02);
+    r.session += 2;
+    r.run(10.0);
+    for _ in 0..5 {
+        r.pc.pause(30.0);
+        r.run(8.0);
+    }
+    assert_eq!(r.player.gaps(), gaps + 5);
+    assert!(r.player.delay() < before + 30, "{} {before}", r.player.delay());
 }
 
 #[test]

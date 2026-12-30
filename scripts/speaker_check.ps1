@@ -44,9 +44,9 @@ function Send-Console([string]$Text, [int]$Ms = 100) { $s.Write("$Text`n"); Star
 function Get-Status {
     $clock = [Diagnostics.Stopwatch]::GetTimestamp() / [Diagnostics.Stopwatch]::Frequency
     $t = Send-Console 'i'
-    if ($t -notmatch '(?s)sound=(\w+).*missed=(\d+).*peak=(\d+) vol=(\d+) spare=(\d+)us.*pc speaker=(\w+) packets=(\d+) delay=(\d+)us gaps=(\d+) clock=([+-]\d+)ppm') { throw "No PC mode in this firmware? $t" }
+    if ($t -notmatch '(?s)sound=(\w+).*missed=(\d+).*peak=(\d+) vol=(\d+) spare=(\d+)us.*pc speaker=(\w+) packets=(\d+) missing=(\d+) delay=(\d+)us gaps=(\d+) clock=([+-]\d+)ppm') { throw "No PC mode in this firmware? $t" }
     [pscustomobject]@{ At = $clock; Sound = $Matches[1]; Missed = [int]$Matches[2]; Peak = [int]$Matches[3]; Volume = [int]$Matches[4]; Spare = [int]$Matches[5]
-        Speaker = $Matches[6]; Packets = [int64]$Matches[7]; Delay = [int]$Matches[8]; Gaps = [int]$Matches[9]; Clock = [int]$Matches[10]; Text = $t }
+        Speaker = $Matches[6]; Packets = [int64]$Matches[7]; Missing = [int]$Matches[8]; Delay = [int]$Matches[9]; Gaps = [int]$Matches[10]; Clock = [int]$Matches[11]; Text = $t }
 }
 function Select-Sound([string]$Name) { for ($i = 0; $i -lt 5 -and (Get-Status).Sound -ne $Name; $i++) { Send-Console 's' 300 | Out-Null } }
 $before = Get-Status
@@ -62,6 +62,7 @@ try {
     Assert 'the speaker plays' ($last.Speaker -eq 'playing') $last.Text
     Assert 'its sound comes through' ($last.Peak -gt 50) $last.Peak
     Assert "a packet every millisecond: $($rate.ToString('0.0')) a second" ([Math]::Abs($rate - 1000) -lt 10) $rate
+    Assert 'and none is missing' ($last.Missing -eq 0) "$($last.Missing) ms"
     Assert 'no gaps, and no block too late' ($last.Gaps -eq $first.Gaps -and $last.Missed -eq $first.Missed) $last.Text
     "delay on the board $($last.Delay) us, clocks differ by $($last.Clock) millionths, $($last.Spare) us to spare"
 } finally {

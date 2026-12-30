@@ -25,9 +25,9 @@ async function start(options = {}) {
 }
 async function state(board) {
   const text = await board.ask('i', 8);
-  const m = text.match(/^PIANO up=(\d+)s reset=(\S+) sound=(\w+) flash=(\d+)KB bank=(\w+) check=\d+ms\naudio now=([\d.]+)% max=([\d.]+)% missed=(\d+) blocks=(\d+) voices=(\d+) peak=(\d+) vol=(\d+) spare=(\d+)us\nkeys presses=(\d+) scans=(\d+) lost=(\d+) wait_max=(\d+)us loop_max=(\d+)us midi=(\w+) sent=(\d+)\nhand sensor=(\w+) errors=(\d+) restarts=(\d+) at=(-?\d+)mm pedal=(\w+)\nsettings state=(\w+) kept=(\d+\/\w+) saves=(\d+) room=(\d+) write_max=(\d+)us\npc speaker=(\w+) packets=(\d+) delay=(\d+)us gaps=(\d+) clock=([+-]\d+)ppm answer=(\d+)us answer_max=(\d+)us\n(?:crash .*\n)?$/);
+  const m = text.match(/^PIANO up=(\d+)s reset=(\S+) sound=(\w+) flash=(\d+)KB bank=(\w+) check=\d+ms\naudio now=([\d.]+)% max=([\d.]+)% missed=(\d+) blocks=(\d+) voices=(\d+) peak=(\d+) vol=(\d+) spare=(\d+)us\nkeys presses=(\d+) scans=(\d+) lost=(\d+) wait_max=(\d+)us loop_max=(\d+)us midi=(\w+) sent=(\d+)\nhand sensor=(\w+) errors=(\d+) restarts=(\d+) at=(-?\d+)mm pedal=(\w+)\nsettings state=(\w+) kept=(\d+\/\w+) saves=(\d+) room=(\d+) write_max=(\d+)us\npc speaker=(\w+) packets=(\d+) missing=(\d+) delay=(\d+)us gaps=(\d+) clock=([+-]\d+)ppm answer=(\d+)us answer_max=(\d+)us\n(?:crash .*\n)?$/);
   if (!m) throw new Error(`strange status: ${JSON.stringify(text)}`);
-  const names = 'up reset sound flash bank now max missed blocks voices peak volume spare presses scans lost waitMax loopMax midi sent sensor errors restarts at pedal state kept saves room writeMax speaker packets delay gaps clock answer answerMax'.split(' ');
+  const names = 'up reset sound flash bank now max missed blocks voices peak volume spare presses scans lost waitMax loopMax midi sent sensor errors restarts at pedal state kept saves room writeMax speaker packets missing delay gaps clock answer answerMax'.split(' ');
   return Object.fromEntries(names.map((n, i) => [n, /^[+-]?[\d.]+$/.test(m[i + 1]) ? Number(m[i + 1]) : m[i + 1]]));
 }
 // How loud a note is in some audio.
@@ -377,7 +377,7 @@ const parts = {
     u.sound.wave = wave(1000, 16000); await b.ask('r'); await b.ask('m', 20);
     for (let i = 0; i < 300; i++) u.play(0x90, i & 127, 0);
     for (let i = 0; i < 6; i++) await b.ask('i', 5); await b.ask('l', 1300); await b.go(300); s = await state(b);
-    same('saving, floods and the load test do not disturb it', `${s.gaps} ${s.missed} ${u.lostSound} ${s.kept}`, '0 0 0 50/pc');
+    same('saving, floods and the load test do not disturb it', `${s.gaps} ${s.missed} ${s.missing} ${u.lostSound} ${s.kept}`, '0 0 0 0 50/pc');
     const packets = s.packets; await b.go(200 - 8); s = await state(b); check('no packet is lost', Math.abs(s.packets - packets - 200) <= 1, s.packets - packets);
     // Another sound: silence, though the PC goes on.
     await select(b, 'piano'); await b.go(1500); audio = await listen(20);
@@ -399,8 +399,14 @@ const parts = {
     await answer(b, u.play_sound((n) => { const x = Math.round(16000 * Math.sin(2 * Math.PI * 440 * n / 48000)); return [x, x]; }, { lateUs: jitter }));
     await b.go(4000); let s = await state(b);
     check(`a clock 300 millionths fast is followed (${s.clock}), ${s.delay} us`, s.gaps === 0 && s.clock > 150 && s.clock < 450 && s.delay < 4500 && !s.missed, s);
+    // A PC that skips a packet, and one that pauses for 5 ms.
+    await b.ask('r'); const sound = u.sound, skip = async (ms) => { sound.lateUs = () => 1e9; await b.go(ms); sound.lateUs = jitter; };
+    await skip(5); await b.go(300); s = await state(b);
+    check('sound that the PC did not send is counted', s.missing >= 4 && s.missing <= 6 && s.gaps === 1, s);
+    await answer(b, u.stop_sound()); await b.go(20); await answer(b, u.play_sound(sound.wave, { lateUs: jitter })); await b.go(400); s = await state(b);
+    check(`and a new stream starts with a short queue again, ${s.delay} us`, s.delay < 4500 && s.gaps === 1, s);
     late = 700; await b.go(3); late = 0; await b.go(500); s = await state(b);
-    check('a late packet is not noticed', s.gaps === 0 && u.lostSound === 0, s);
+    check('a late packet is not noticed', s.gaps === 1 && u.lostSound === 0, s);
     b.audio = []; b.record = true; await b.go(300); b.record = false;
     const a = b.audio, bends = a.slice(2).map((x, i) => Math.abs(x - 2 * a[i + 1] + a[i])), peak = Math.max(...a);
     check('and the tone stays smooth', peak > 7000 && Math.max(...bends) < peak * 0.0034 + 4, [peak, Math.max(...bends)]);

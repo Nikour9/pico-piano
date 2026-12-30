@@ -61,6 +61,9 @@ pub struct Piano<'a> {
     pub answer: AnswerTime,
     /// Milliseconds of sound received from the PC.
     pub packets: u32,
+    /// Since the peaks were reset: milliseconds for which it sent nothing though the speaker was open.
+    pub missing: u32,
+    packet_us: Option<u32>,
 
     chosen: Settings, // set on the instrument itself, and remembered
     midi: MidiOut,
@@ -108,6 +111,8 @@ impl<'a> Piano<'a> {
             pedal_down: false,
             answer: AnswerTime::default(),
             packets: 0,
+            missing: 0,
+            packet_us: None,
             chosen,
             midi: MidiOut::new(),
             button: Button::default(),
@@ -419,10 +424,18 @@ impl<'a> Piano<'a> {
             self.pc_heard = heard;
             self.audio.new_pc_session();
         }
+        if !self.usb.speaker_open() {
+            self.packet_us = None;
+        }
         // Taken in any mode, so that nothing old is waiting when it is wanted.
         let mut packet = [0; SPEAKER_FRAMES];
         while let Some(samples) = self.usb.read_speaker(&mut packet) {
             self.packets = self.packets.wrapping_add(1);
+            // One a millisecond, give or take the time that this loop takes for a turn.
+            let now_us = time::now_us();
+            if let Some(before_us) = self.packet_us.replace(now_us) {
+                self.missing += (now_us.wrapping_sub(before_us) + 500).saturating_sub(1_000) / 1_000;
+            }
             if heard {
                 self.audio.send_pc_sound(samples);
                 self.answer.listen(samples);

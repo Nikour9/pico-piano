@@ -72,7 +72,8 @@ less than 10, the next start is at 10, so the instrument never seems dead.
 - For a short delay, let the program reach the speaker directly, through [ASIO4ALL](https://asio4all.org/) or "WASAPI exclusive",
   at 48 kHz, with as small a buffer as plays without crackling. The usual Windows path adds tens of milliseconds.
 - To see the delay, press a few keys, each after a moment of silence, and send `i` to the [console](#console): `answer` is the time from
-  the key to the sound. The board's own share is about 4 ms.
+  the key to the sound. The board's own share is about 4 ms. If `missing` grows, the PC sometimes sent nothing: its buffer is too small.
+  `r` starts both counts afresh.
 - Windows may make a newly found speaker its default. If the PC falls silent, choose your usual one again in the sound
   settings. Windows remembers that.
 
@@ -141,7 +142,7 @@ cargo run --release -p render -- ../build/piano/rich.bin ../build/piano/demo.txt
   confirms that it is playing no recording. It takes about 0.2 ms. The slow erasing happens only at power-on.
 - **The PC's sound cannot drift away.** The clocks of PC and board never agree exactly, so the board reads the sound a few
   millionths faster or slower than it comes, and calculates the samples in between. That holds the queue at about 3 ms for as long
-  as it plays. If a PC is often late, the queue grows by a millisecond at a time until it no longer matters.
+  as it plays. If a PC is often late, the queue grows by a millisecond at a time until it no longer matters, or until the next program plays.
 - **MIDI out sends the difference** between what should sound and what the PC was told, so a stalled PC cannot leave a note stuck.
 
 | Folder | Contents |

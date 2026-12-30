@@ -78,6 +78,8 @@ static FILTERS: [[i16; TAPS]; PHASES + 1] = {
 const PPM: i32 = 4_295;
 /// 1.7 hundredths of a semitone: nobody hears it, and no two crystals are this far apart.
 const MOST_DRIFT: i32 = 1_000 * PPM;
+/// The most that USB allows two clocks to differ. Whatever seems to be more is missing sound.
+const MOST_LEARNED: i32 = 500 * PPM;
 /// The most samples a block can take in.
 const BLOCK_NEEDS: usize = BLOCK_FRAMES + 1;
 /// 1 ms: a packet may be late by this much without being missed.
@@ -221,6 +223,8 @@ impl PcAudio {
     /// True once enough has come in to start.
     fn begin<const N: usize>(&mut self, input: &mut Consumer<'_, i16, N>, session: u32) -> bool {
         const SHORT_BLOCKS: u32 = 75; // 0.1 s
+        // Including the time to fill the queue again. After a longer pause, a margin would not have helped.
+        const COVERED_BLOCKS: u32 = 8;
         if let Some(end) = &mut self.end {
             end.blocks_ago = end.blocks_ago.saturating_add(1);
         }
@@ -228,14 +232,18 @@ impl PcAudio {
         if waiting < self.start_level() + TAPS {
             return false;
         }
-        if let Some(end) = self.end.take()
-            && end.session == session
-            && end.blocks_ago < SHORT_BLOCKS
-        {
-            self.gaps += 1;
-            if end.ran_dry {
-                // This PC is less punctual than thought.
-                self.margin = (self.margin + MARGIN_STEP).min(MOST_MARGIN);
+        if let Some(end) = self.end.take() {
+            if end.session != session {
+                self.margin = MARGIN; // perhaps another program, or a better setting
+            } else if end.blocks_ago < SHORT_BLOCKS {
+                self.gaps += 1;
+                if end.ran_dry && end.blocks_ago <= COVERED_BLOCKS {
+                    // This PC is less punctual than thought. The queue then fills a little further.
+                    self.margin = (self.margin + MARGIN_STEP).min(MOST_MARGIN);
+                    if waiting < self.start_level() + TAPS {
+                        return self.wait_for_more(session);
+                    }
+                }
             }
         }
         while waiting > self.start_level() + TAPS {
@@ -253,6 +261,12 @@ impl PcAudio {
         true
     }
 
+    /// The break has been dealt with, and still goes on for a block or two.
+    fn wait_for_more(&mut self, session: u32) -> bool {
+        self.end = Some(End { session, ran_dry: false, blocks_ago: u32::MAX });
+        false
+    }
+
     fn start_level(&self) -> usize {
         BLOCK_NEEDS + self.margin + UNEVEN
     }
@@ -268,7 +282,7 @@ impl PcAudio {
         self.blocks += 1;
         if self.blocks == WINDOW_BLOCKS {
             let excess = self.fewest_left as i32 - self.margin as i32;
-            self.learned = (self.learned + excess * LEARN).clamp(-MOST_DRIFT, MOST_DRIFT);
+            self.learned = (self.learned + excess * LEARN).clamp(-MOST_LEARNED, MOST_LEARNED);
             self.drift = (self.learned + excess * PULL).clamp(-MOST_DRIFT, MOST_DRIFT);
             self.average = self.total / WINDOW_BLOCKS as usize;
             self.new_window();
