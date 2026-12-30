@@ -29,7 +29,7 @@ never crackle, hang or leave a note stuck, and it must respond at once.
 
 On the emulated board, a key was heard 1.7 ms after it closed on average, and 2.6 ms at most.
 
-**Status:** all four sounds, the PC mode, hand control and saved settings work. Still to be tested on the board: the PC mode with ASIO4ALL, unplugging the sensor
+**Status:** all four sounds, the PC mode (also with ASIO4ALL), hand control and saved settings work. Still to be tested on the board: unplugging the sensor
 while playing, a run of several hours, and MIDI notes played right after plugging in, before a program on the PC listens.
 
 The firmware began in C++ and was then rewritten in Rust. The [original](#the-original-c-version) has its own branch.
