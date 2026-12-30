@@ -17,7 +17,8 @@ C++ version is smaller and has been played for longer.
 | Notes at once | 16 | 32 |
 | Audio core, 16 Organ, Piano, Theremin, Prisoner notes (emulated) | 20, 18, 21, 63% | 16, 17, 18, 35% |
 | Audio core, 32 notes | - | 31, 32, 34, 65% |
-| Program in flash | 75 KB | 145 KB |
+| Program in flash | 75 KB | 146 KB |
+| Sound back after a hang of either core (real board) | 1.3 s | 0.8 s |
 
 Busiest block on the real board, with all notes started at once:
 
@@ -45,7 +46,7 @@ samples without delay, so the piano takes a little more on the real board.
 
 ## What it does right
 - **The PC and the player no longer disturb each other.** All notes off, or a PC that sleeps or leaves, ends only the PC's own
-  notes. A PC that comes back is told what sounds, and gets no backlog of old notes. A program that sends the player's notes
+  notes. A PC that is connected again is told what sounds, and gets no backlog of old notes. A program that sends the player's notes
   straight back does not strike the string twice.
 - **Pitch bend from the PC works** for Theremin and Prisoner.
 - **A note never starts with an old bend of the hand,** and a chord lifted unevenly under a hand no longer stops and starts.
