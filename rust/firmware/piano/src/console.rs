@@ -211,12 +211,13 @@ fn print_status(piano: &mut Piano) {
     ));
     let midi = if usb.mounted() { "on" } else { "off" };
     usb.print(format_args!(
-        "keys presses={} scans={} lost={} wait_max={}us loop_max={}us midi={midi}\n",
+        "keys presses={} scans={} lost={} wait_max={}us loop_max={}us midi={midi} sent={}\n",
         piano.key_presses,
         keys.scans(),
         keys.lost(),
         stat(&STATS.max_wait_us),
         piano.max_loop_us,
+        usb.midi_sent(),
     ));
     usb.print(format_args!(
         "hand sensor={} errors={} restarts={} at={}mm pedal={}\n",

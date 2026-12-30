@@ -17,9 +17,10 @@ public static class Midi {
   [DllImport("winmm.dll")] static extern uint midiOutShortMsg(IntPtr h, uint msg);
   [DllImport("winmm.dll")] static extern uint midiOutClose(IntPtr h);
   static IntPtr hin, hout; static Callback keep; static List<string> log = new List<string>();
+  public static int Received;
   static void OnMessage(IntPtr h, uint msg, IntPtr inst, IntPtr p1, IntPtr p2) {
     if (msg != 0x3C3) return; long m = p1.ToInt64();
-    lock (log) log.Add(String.Format("{0:X2} {1} {2}", m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF)); }
+    lock (log) { Received++; log.Add(String.Format("{0:X2} {1} {2}", m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF)); } }
   public static void Open(string name) {
     uint i = 0, o = 0; InCaps ic; OutCaps oc;
     for (; i < midiInGetNumDevs(); i++) { midiInGetDevCapsW((IntPtr)i, out ic, (uint)Marshal.SizeOf(typeof(InCaps))); if (ic.name.Contains(name)) break; }

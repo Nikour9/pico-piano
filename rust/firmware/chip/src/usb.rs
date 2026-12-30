@@ -157,6 +157,11 @@ impl Usb {
         ConsoleQueue::SIZE - self.port.console_waiting.count
     }
 
+    /// MIDI messages handed to the PC so far.
+    pub fn midi_sent(&self) -> u32 {
+        self.port.midi_sent
+    }
+
     /// The next MIDI message from the PC, as a USB-MIDI packet.
     pub fn read_midi(&mut self) -> Option<Packet> {
         self.port.read_midi()
@@ -265,6 +270,7 @@ struct Port {
     frame: Frame,
     midi_waiting: [Packet; Self::MIDI_QUEUE],
     midi_count: usize,
+    midi_sent: u32,
     midi_read: [u8; PACKET_BYTES],
     midi_read_at: usize,
     midi_read_end: usize,
@@ -308,6 +314,7 @@ impl Port {
             frame: Frame { number: 0, after_us: 0, before_us: 0, looked_us: 0 },
             midi_waiting: [[0; 4]; Self::MIDI_QUEUE],
             midi_count: 0,
+            midi_sent: 0,
             midi_read: [0; PACKET_BYTES],
             midi_read_at: 0,
             midi_read_end: 0,
@@ -360,6 +367,7 @@ impl Port {
             self.midi_unfinished = count == PACKET_BYTES / 4;
             self.midi_waiting.copy_within(count..self.midi_count, 0);
             self.midi_count -= count;
+            self.midi_sent += count as u32;
         }
     }
 

@@ -25,9 +25,9 @@ async function start(options = {}) {
 }
 async function state(board) {
   const text = await board.ask('i', 8);
-  const m = text.match(/^PIANO up=(\d+)s reset=(\S+) sound=(\w+) flash=(\d+)KB bank=(\w+) check=\d+ms\naudio now=([\d.]+)% max=([\d.]+)% missed=(\d+) blocks=(\d+) voices=(\d+) peak=(\d+) vol=(\d+) spare=(\d+)us\nkeys presses=(\d+) scans=(\d+) lost=(\d+) wait_max=(\d+)us loop_max=(\d+)us midi=(\w+)\nhand sensor=(\w+) errors=(\d+) restarts=(\d+) at=(-?\d+)mm pedal=(\w+)\nsettings state=(\w+) kept=(\d+\/\w+) saves=(\d+) room=(\d+) write_max=(\d+)us\n(?:crash .*\n)?$/);
+  const m = text.match(/^PIANO up=(\d+)s reset=(\S+) sound=(\w+) flash=(\d+)KB bank=(\w+) check=\d+ms\naudio now=([\d.]+)% max=([\d.]+)% missed=(\d+) blocks=(\d+) voices=(\d+) peak=(\d+) vol=(\d+) spare=(\d+)us\nkeys presses=(\d+) scans=(\d+) lost=(\d+) wait_max=(\d+)us loop_max=(\d+)us midi=(\w+) sent=(\d+)\nhand sensor=(\w+) errors=(\d+) restarts=(\d+) at=(-?\d+)mm pedal=(\w+)\nsettings state=(\w+) kept=(\d+\/\w+) saves=(\d+) room=(\d+) write_max=(\d+)us\n(?:crash .*\n)?$/);
   if (!m) throw new Error(`strange status: ${JSON.stringify(text)}`);
-  const names = 'up reset sound flash bank now max missed blocks voices peak volume spare presses scans lost waitMax loopMax midi sensor errors restarts at pedal state kept saves room writeMax'.split(' ');
+  const names = 'up reset sound flash bank now max missed blocks voices peak volume spare presses scans lost waitMax loopMax midi sent sensor errors restarts at pedal state kept saves room writeMax'.split(' ');
   return Object.fromEntries(names.map((n, i) => [n, /^-?[\d.]+$/.test(m[i + 1]) ? Number(m[i + 1]) : m[i + 1]]));
 }
 // How loud a note is in some audio.

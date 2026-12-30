@@ -17,7 +17,17 @@ C++ version is smaller and has been played for longer.
 | Notes at once | 16 | 32 |
 | Audio core, 16 Organ, Piano, Theremin, Prisoner notes (emulated) | 20, 18, 21, 63% | 16, 17, 18, 35% |
 | Audio core, 32 notes | - | 31, 32, 34, 65% |
-| Program in flash | 75 KB | 147 KB |
+| Program in flash | 75 KB | 145 KB |
+
+Busiest block on the real board, with all notes started at once:
+
+| | C++, 16 notes | Rust, 32 notes |
+|---|---|---|
+| Prisoner | 75% | 61% |
+| Piano | 33% | 40% |
+| Theremin | 27% | 28% |
+| Organ | 26% | 27% |
+| Missed blocks | 0 | 0 |
 
 "Emulated" means the finished firmware on the emulated RP2040 in [`rust/emulator`](../rust/emulator). It reads the piano
 samples without delay, so the piano takes a little more on the real board.
@@ -66,6 +76,7 @@ samples without delay, so the piano takes a little more on the real board.
 | Hand tracking, button and MIDI against C++, 33 million steps | Identical |
 | Saved settings against C++, 100,000 simulated power cuts | Every byte identical |
 | Each assembly loop against plain Rust, on the emulated chip, over 10,000 blocks | Identical |
-| The finished firmware on the emulated board | All 132 checks |
+| The finished firmware on the emulated board | All 134 checks |
+| Six kinds of crash, forced on the real board | It restarted each time and named the place |
 
 "Ordinary" is what the changes above leave alone: at most 16 notes at once, not too loud, and played on the keys.

@@ -8,6 +8,7 @@ function Assert-Equal($Name, $Got, $Want) {
 $s = New-Object System.IO.Ports.SerialPort (Get-PianoPort), 115200
 $s.DtrEnable = $true; $s.Open()
 function Send-Console([string]$Text, [int]$Ms = 100) { $s.Write("$Text`n"); Start-Sleep -Milliseconds $Ms; $s.ReadExisting() }
+function Get-Sent { if ((Send-Console 'i') -match 'sent=(\d+)') { [int]$Matches[1] } }  # only the Rust version counts
 function Get-Voices { if ((Send-Console 'i') -match 'voices=(\d+)') { [int]$Matches[1] } }
 function Select-Sound([string]$Name) {
     for ($i = 0; $i -lt 4 -and (Send-Console 'i') -notmatch "sound=$Name"; $i++) { Send-Console 's' 300 | Out-Null }
@@ -18,6 +19,7 @@ try {
     Send-Console 'v0' | Out-Null
     Select-Sound 'piano'
     Start-Sleep -Milliseconds 300; [Midi]::Take() | Out-Null
+    $sent = Get-Sent; $received = [Midi]::Received
     Send-Console 'k60' 400 | Out-Null
     Assert-Equal 'key press reaches the PC' ([Midi]::Take()) '90 60 100, 80 60 0'
     Send-Console 'k84' 60 | Out-Null; Send-Console 'p' 300 | Out-Null
@@ -52,6 +54,7 @@ try {
     Assert-Equal 'prisoner: the hand bends two notes together' ([Midi]::Take()) 'B0 101 0, B0 100 0, B0 6 12, B0 101 127, B0 100 127, E0 127 95, 90 60 100, 90 64 100, 90 67 100, 80 60 0, 80 64 0, 80 67 0, 90 71 100, 90 74 100, 80 71 0, 80 74 0'
     Send-Console 'x365' 1500 | Out-Null
     Assert-Equal 'prisoner: the far zone returns the notes to their exact pitch' ([Midi]::Take()) 'B0 101 0, B0 100 0, B0 6 12, B0 101 127, B0 100 127, E0 0 64, 90 71 100, 90 74 100, 80 71 0, 80 74 0'
+    if ($null -ne $sent) { Assert-Equal 'the PC got every message exactly once' ([Midi]::Received - $received) ((Get-Sent) - $sent) }
     Select-Sound 'piano'
 } finally { Send-Console "v$volume" | Out-Null; [Midi]::Close(); $s.Close() }
 if ($script:failed) { throw "$script:failed MIDI checks failed" }
