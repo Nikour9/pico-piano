@@ -2,7 +2,7 @@
 use core::{
     mem::MaybeUninit,
     sync::atomic::{
-        AtomicBool, AtomicU32,
+        AtomicBool, AtomicI32, AtomicU32,
         Ordering::{Acquire, Relaxed, Release},
     },
 };
@@ -16,6 +16,8 @@ use chip::{
 };
 use pico_piano_core::{
     board::{BCLK_PIN, DATA_PIN},
+    loops::Bus,
+    pc_audio::{self, PcAudio, frames_to_us},
     sample_bank::SampleBank,
     space::Space,
     spsc_queue::{Consumer, Producer, SpscQueue},
@@ -37,6 +39,17 @@ pub struct Stats {
     pub peak: AtomicU32,
     pub voices: AtomicU32,
     pub reset_peaks: AtomicBool,
+    pub pc: PcStats,
+}
+
+/// The sound from the PC.
+pub struct PcStats {
+    pub playing: AtomicBool,
+    /// From the arrival of a sample to its turn at the amplifier.
+    pub delay_us: AtomicU32,
+    pub gaps: AtomicU32,
+    /// How much faster its clock runs, in millionths.
+    pub drift_ppm: AtomicI32,
 }
 
 pub static STATS: Stats = Stats {
@@ -49,6 +62,12 @@ pub static STATS: Stats = Stats {
     peak: AtomicU32::new(0),
     voices: AtomicU32::new(0),
     reset_peaks: AtomicBool::new(false),
+    pc: PcStats {
+        playing: AtomicBool::new(false),
+        delay_us: AtomicU32::new(0),
+        gaps: AtomicU32::new(0),
+        drift_ppm: AtomicI32::new(0),
+    },
 };
 
 /// An event, and when its key moved. Zero: not worth measuring.
@@ -59,6 +78,9 @@ struct Timed {
 }
 
 static EVENTS: SpscQueue<Timed, QUEUE> = SpscQueue::new();
+static PC_SOUND: SpscQueue<i16, { pc_audio::QUEUE }> = SpscQueue::new();
+/// Changes whenever the PC's sound may stop or start for a good reason.
+static PC_SESSION: AtomicU32 = AtomicU32::new(0);
 static LOST_EVENT: AtomicBool = AtomicBool::new(false);
 static BEND: AtomicU32 = AtomicU32::new(0);
 /// Events carried out, up to and including the last block.
@@ -78,6 +100,7 @@ pub struct Parts {
 /// Core 0's end.
 pub struct Audio {
     events: Producer<'static, Timed, QUEUE>,
+    pc_sound: Producer<'static, i16, { pc_audio::QUEUE }>,
     sent: u32,
 }
 
@@ -85,6 +108,7 @@ impl Audio {
     pub fn start(parts: Parts, piano: Option<SampleBank>) -> Self {
         static SPACE: TakeOnce<Space> = TakeOnce::new(Space::new());
         static SYNTH: TakeOnce<MaybeUninit<Synth>> = TakeOnce::new(MaybeUninit::uninit());
+        static PC: TakeOnce<PcAudio> = TakeOnce::new(PcAudio::new());
         static STACK: Stack<1024> = Stack::new();
 
         let synth = SYNTH.take().write(Synth::new(SPACE.take()));
@@ -92,13 +116,21 @@ impl Audio {
             synth.set_piano(bank);
         }
         let (producer, consumer) = EVENTS.split();
+        let (pc_producer, pc_sound) = PC_SOUND.split();
         let Parts { dma, pio, mut ppb, mut psm, mut sio } = parts;
-        let core1 =
-            Core1 { synth, events: consumer, taken: 0, usual: CYCLES_PER_BLOCK, fetcher: Fetcher::new(&dma) };
+        let core1 = Core1 {
+            synth,
+            events: consumer,
+            pc: PC.take(),
+            pc_sound,
+            taken: 0,
+            usual: CYCLES_PER_BLOCK,
+            fetcher: Fetcher::new(&dma),
+        };
         Multicore::new(&mut psm, &mut ppb, &mut sio.fifo).cores()[1]
             .spawn(STACK.take().expect("one audio core"), move || core1.run(&dma, &pio))
             .expect("the second core answers");
-        Self { events: producer, sent: 0 }
+        Self { events: producer, pc_sound: pc_producer, sent: 0 }
     }
 
     pub fn send(&mut self, event: SynthEvent) {
@@ -131,6 +163,21 @@ impl Audio {
         BEND.store(bend.pack(), Relaxed);
     }
 
+    /// Sound from the PC, one channel. The whole packet is dropped if the queue is full, which only happens
+    /// while core 1 does not play.
+    pub fn send_pc_sound(&mut self, samples: &[i16]) {
+        if self.pc_sound.room() >= samples.len() {
+            for &sample in samples {
+                self.pc_sound.push(sample);
+            }
+        }
+    }
+
+    /// Whatever the PC's sound does next, it is on purpose.
+    pub fn new_pc_session(&mut self) {
+        PC_SESSION.store(PC_SESSION.load(Relaxed).wrapping_add(1), Relaxed);
+    }
+
     /// Hangs core 1 for good, to test that the watchdog notices.
     pub fn freeze_for_test(&mut self) {
         FREEZE.store(true, Relaxed);
@@ -146,6 +193,8 @@ fn raise(peak: &AtomicU32, value: u32) {
 struct Core1 {
     synth: &'static mut Synth<'static>,
     events: Consumer<'static, Timed, QUEUE>,
+    pc: &'static mut PcAudio,
+    pc_sound: Consumer<'static, i16, { pc_audio::QUEUE }>,
     taken: u32,
     /// What the last block took, in cycles.
     usual: u32,
@@ -161,6 +210,8 @@ const EVENT: u32 = 2_500;
 const RESERVE: u32 = 20_000;
 /// Rendering starts so late that this many new notes still fit.
 const NEW_NOTES: u32 = 5;
+/// While the PC plays there are none, only the chime. The later the start, the less of its sound must wait.
+const NEW_NOTES_WITH_PC: u32 = 2;
 
 impl Core1 {
     fn run(mut self, dma: &pac::DMA, pio: &pac::PIO0) -> ! {
@@ -176,14 +227,15 @@ impl Core1 {
             let block = output.wait();
             // The later it starts, the newer the keys it hears.
             let known = self.usual + self.usual / 8 + RESERVE;
-            let left = output.wait_until_left(block, known + NEW_NOTES * NEW_VOICE);
-            self.render(output.block(block), left.saturating_sub(known));
+            let new_notes = if self.pc.playing() { NEW_NOTES_WITH_PC } else { NEW_NOTES };
+            let left = output.wait_until_left(block, known + new_notes * NEW_VOICE);
+            self.render(output.block(block), left, left.saturating_sub(known));
             output.check_in_time(block);
         }
     }
 
-    /// `spare`: cycles for whatever is new.
-    fn render(&mut self, block: &mut [u32; BLOCK_FRAMES], mut spare: u32) {
+    /// `left`: cycles until the block is due. `spare`: cycles for whatever is new.
+    fn render(&mut self, block: &mut [u32; BLOCK_FRAMES], left: u32, mut spare: u32) {
         while FREEZE.load(Relaxed) {
             asm::nop();
         }
@@ -232,7 +284,7 @@ impl Core1 {
 
         let mut samples = [0i16; BLOCK_FRAMES];
         self.fetcher.start(self.synth.upcoming());
-        self.synth.render(&mut samples);
+        self.render_mix(left, &mut samples);
         self.fetcher.wait(); // before the flash can count as free
         let mut peak = 0;
         for (out, sample) in block.iter_mut().zip(samples) {
@@ -250,6 +302,20 @@ impl Core1 {
         READS_SAMPLES.store(self.synth.reads_samples(), Relaxed);
         FINISHED.store(self.taken, Release); // last: vouches for the line above
         STATS.blocks.store(STATS.blocks.load(Relaxed).wrapping_add(1), Relaxed);
+    }
+}
+
+impl Core1 {
+    /// The synth, and the PC's sound if there is any.
+    fn render_mix(&mut self, left: u32, samples: &mut [i16; BLOCK_FRAMES]) {
+        let mut line: Bus = [0; BLOCK_FRAMES];
+        let playing = self.pc.render(&mut self.pc_sound, PC_SESSION.load(Relaxed), &mut line);
+        self.synth.render_with(playing.then_some(&line), samples);
+        let waits_us = frames_to_us(self.pc.delay()) + left / (CPU_HZ / 1_000_000);
+        STATS.pc.playing.store(playing, Relaxed);
+        STATS.pc.delay_us.store(if playing { waits_us } else { 0 }, Relaxed);
+        STATS.pc.gaps.store(self.pc.gaps(), Relaxed);
+        STATS.pc.drift_ppm.store(self.pc.drift_ppm(), Relaxed);
     }
 }
 

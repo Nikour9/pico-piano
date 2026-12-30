@@ -24,6 +24,7 @@ fn sound_name(sound: Sound) -> &'static str {
         Sound::Piano => "piano",
         Sound::Theremin => "theremin",
         Sound::Prisoner => "prisoner",
+        Sound::Pc => "pc",
     }
 }
 
@@ -89,6 +90,7 @@ impl Console {
             b'r' => {
                 STATS.reset_peaks.store(true, Relaxed);
                 piano.max_loop_us = 0;
+                piano.answer.longest_us = 0;
                 piano.usb.print(format_args!("peaks reset\n"));
             }
             b'v' => {
@@ -236,6 +238,21 @@ fn print_status(piano: &mut Piano) {
         settings.saves(),
         settings.room(),
         settings.write_max_us(),
+    ));
+    let pc = &STATS.pc;
+    usb.print(format_args!(
+        "pc speaker={} packets={} delay={}us gaps={} clock={:+}ppm answer={}us answer_max={}us\n",
+        match usb.speaker_open() {
+            _ if pc.playing.load(Relaxed) => "playing",
+            true => "open",
+            false => "closed",
+        },
+        piano.packets,
+        stat(&pc.delay_us),
+        stat(&pc.gaps),
+        pc.drift_ppm.load(Relaxed),
+        piano.answer.last_us,
+        piano.answer.longest_us,
     ));
     if let Some(crash) = piano.watchdog.crash() {
         let Crash { core, exception, pc, lr, sp, place, .. } = crash;

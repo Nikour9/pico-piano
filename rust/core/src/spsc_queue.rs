@@ -77,6 +77,12 @@ pub struct Consumer<'a, T, const N: usize> {
 }
 
 impl<T: Copy, const N: usize> Consumer<'_, T, N> {
+    /// At least this many items can be taken.
+    pub fn waiting(&self) -> usize {
+        let tail = self.queue.tail.load(Ordering::Relaxed);
+        self.queue.head.load(Ordering::Acquire).wrapping_sub(tail) as usize
+    }
+
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
         let tail = self.queue.tail.load(Ordering::Relaxed);

@@ -18,7 +18,7 @@ C++ version is smaller and has been played for longer.
 | Notes at once | 16 | 32 |
 | Audio core, 16 Organ, Piano, Theremin, Prisoner notes (emulated) | 20, 18, 21, 63% | 16, 17, 18, 35% |
 | Audio core, 32 notes | - | 31, 32, 34, 65% |
-| Program in flash | 75 KB | 146 KB |
+| Program in flash | 75 KB | 150 KB |
 | Sound back after a hang of either core (real board) | 1.3 s | 0.8 s |
 
 Busiest block on the real board, with all notes started at once:
@@ -43,6 +43,7 @@ samples without delay, so the piano takes a little more on the real board.
   a chord. Below about volume 75 nothing changes.
 - **Piano notes from the PC are as loud as they are played.** Velocity 100 sounds as before.
 - **Keys keep playing while the button is held,** apart from the two that set the volume.
+- **It can be the PC's speaker.** In the PC mode the keys play a program on the PC, and its sound comes out of the instrument.
 - **It is ready almost at once.** The piano samples are checked while everything else already runs.
 
 ## What it does right

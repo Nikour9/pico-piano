@@ -2,9 +2,11 @@
 
 The firmware of [pico-piano](../README.md). It was ported from the original C++ and has since moved ahead: it is quicker, plays
 twice as many notes at once and has fewer faults. Ordinary playing still sounds the same, sample for sample. It reads the
-same saved settings and piano samples and shows up as the same USB device. [What is different](../docs/rust-comparison.md).
+same saved settings and piano samples and shows up as the same USB device, plus a speaker. [What is different](../docs/rust-comparison.md).
 
 It runs directly on the hardware, without an operating system or async framework, as the C++ does.
+
+Only this version has the [PC mode](../README.md#playing-it), and with it a USB speaker.
 
 ## Building
 Install [rustup](https://rustup.rs). It fetches the right compiler by itself, and the firmware needs nothing else: no Pico
@@ -52,7 +54,7 @@ cargo run --release -p uf2 -- target/thumbv6m-none-eabi/release/loops target/loo
 
 | Folder | Contents |
 |---|---|
-| `core/` | Portable code: synth, key map, hand tracking, sensor driver, MIDI, saved settings |
+| `core/` | Portable code: synth, sound from the PC, key map, hand tracking, sensor driver, MIDI, saved settings |
 | `firmware/chip/` | Start-up, clocks, flash, watchdog and USB of the RP2040 |
 | `firmware/piano/`, `firmware/probe/` | The instrument, and the key-matrix tool |
 | `firmware/loops/` | The test of the assembly loops. It also runs on the board: `i` on the console prints the result |

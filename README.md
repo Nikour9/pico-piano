@@ -7,6 +7,8 @@ never crackle, hang or leave a note stuck, and it must respond at once.
 - **49 keys, 32 notes at once**, with keys scanned 4,000 times a second
 - **Four sounds:** Piano (samples built from a string model and real hammer noise), Theremin, Prisoner (after the
   Prisoner's instrument in *Outer Wilds: Echoes of the Eye*) and Organ
+- **A speaker and keyboard for the PC:** in the PC mode the keys play a program on the PC, and its sound comes out of the
+  instrument's own speaker
 - **A hand in the air as a controller:** a distance sensor is the Piano's sustain pedal and slides the
   Theremin's and Prisoner's notes and chords by up to an octave
 - **USB-MIDI both ways**, including sustain pedal, pitch bend and, for piano notes from the PC, how hard they are played
@@ -37,7 +39,7 @@ The firmware began in C++ and was then rewritten in Rust. The [original](#the-or
 
 | Action | Result |
 |---|---|
-| Tap | Next sound: Piano, Theremin, Prisoner, Organ. Each has its own chime |
+| Tap | Next sound: Piano, Theremin, Prisoner, PC, Organ. Each has its own chime |
 | Hold, and press the top key | Volume up |
 | Hold, and press the key just below it | Volume down |
 | Hold for 1 s | Panic: silence everything |
@@ -62,6 +64,18 @@ less than 10, the next start is at 10, so the instrument never seems dead.
 - The vibrato is on all the time, except with a hand in the far zone, from 36 cm outwards. Notes fade into a large room.
 - It is synthesised in code from measurements of the game's music. No audio from the game is used or included.
 
+**PC**
+- The instrument itself is silent, apart from its chimes. The keys and the hand, as a sustain pedal, go to the PC, and whatever
+  the PC plays to **MT-68 Speaker** comes out of the speaker. In the other modes that sound is ignored.
+- In the music program, choose *MT-68 Piano* as MIDI input and *MT-68 Speaker* as output. The button and the top two keys still
+  set the volume. Without a program that answers, the keys are silent.
+- For a short delay, let the program reach the speaker directly, through [ASIO4ALL](https://asio4all.org/) or "WASAPI exclusive",
+  at 48 kHz, with as small a buffer as plays without crackling. The usual Windows path adds tens of milliseconds.
+- To see the delay, press a few keys, each after a moment of silence, and send `i` to the [console](#console): `answer` is the time from
+  the key to the sound. The board's own share is about 4 ms.
+- Windows may make a newly found speaker its default. If the PC falls silent, choose your usual one again in the sound
+  settings. Windows remembers that.
+
 ## Hardware
 
 | Part | Connection |
@@ -84,6 +98,7 @@ itself. [More on this](rust/README.md#building), also for other systems.
 | `scripts\build.ps1 rust` | Run the PC tests and build the firmware |
 | `scripts\flash.ps1 rust\target\piano.uf2` | Flash it over USB, no BOOT button needed |
 | `scripts\midi_check.ps1` | Test keys, pedal, theremin and USB-MIDI on the connected board |
+| `scripts\speaker_check.ps1` | Play a tone from the PC through the instrument and check that nothing breaks off |
 | `scripts\settings_check.ps1` | Test on the board that volume and sound survive restarts and hangs of either core |
 | `scripts\buzz_test.ps1` | Play test chords from the PC to locate a buzz |
 | `scripts\serial.ps1 -Send i` | Send a console command and print the reply |
@@ -124,6 +139,9 @@ cargo run --release -p render -- ../build/piano/rich.bin ../build/piano/demo.txt
   and retries after a fault.
 - **Saving never disturbs the sound.** The flash cannot be read while it is written, so a save waits until the audio core
   confirms that it is playing no recording. It takes about 0.2 ms. The slow erasing happens only at power-on.
+- **The PC's sound cannot drift away.** The clocks of PC and board never agree exactly, so the board reads the sound a few
+  millionths faster or slower than it comes, and calculates the samples in between. That holds the queue at about 3 ms for as long
+  as it plays. If a PC is often late, the queue grows by a millisecond at a time until it no longer matters.
 - **MIDI out sends the difference** between what should sound and what the PC was told, so a stalled PC cannot leave a note stuck.
 
 | Folder | Contents |

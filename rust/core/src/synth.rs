@@ -31,10 +31,12 @@ pub enum Sound {
     Piano,
     Theremin,
     Prisoner,
+    /// The keys only play the PC, and the speaker plays what the PC makes of it.
+    Pc,
 }
 
 impl Sound {
-    pub const ALL: [Self; 4] = [Self::Organ, Self::Piano, Self::Theremin, Self::Prisoner];
+    pub const ALL: [Self; 5] = [Self::Organ, Self::Piano, Self::Theremin, Self::Prisoner, Self::Pc];
 
     pub fn from_number(number: u8) -> Option<Self> {
         Self::ALL.get(usize::from(number)).copied()
@@ -444,7 +446,7 @@ impl<'a> Synth<'a> {
                 Sound::Theremin => self.sound = &THEREMIN,
                 Sound::Prisoner => self.sound = &PRISONER,
                 Sound::Piano if self.piano_bank.is_some() => self.sound = &PIANO,
-                Sound::Piano => {}
+                Sound::Piano | Sound::Pc => {}
             },
             SynthEvent::Pedal(down) => {
                 self.pedal = down;
@@ -721,6 +723,11 @@ impl<'a> Synth<'a> {
     }
 
     pub fn render(&mut self, out: &mut [i16; BLOCK_FRAMES]) {
+        self.render_with(None, out);
+    }
+
+    /// `line_in` is mixed in before the volume, so that it goes through the same speaker filter and limiter.
+    pub fn render_with(&mut self, line_in: Option<&Bus>, out: &mut [i16; BLOCK_FRAMES]) {
         let mut chorus = [0; BLOCK_FRAMES];
         let mut dry = [0; BLOCK_FRAMES];
         let mut lead = [0; BLOCK_FRAMES];
@@ -756,6 +763,11 @@ impl<'a> Synth<'a> {
             }
             if self.declick.abs() < 64 {
                 self.declick = 0;
+            }
+        }
+        if let Some(line_in) = line_in {
+            for (d, l) in zip(&mut dry, line_in) {
+                *d += l;
             }
         }
         self.master(&mut dry, out);

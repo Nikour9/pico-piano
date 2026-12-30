@@ -1,5 +1,11 @@
 //! What the instrument does with keys, button, hand and MIDI.
-use chip::{gpio, time, usb::Usb, watchdog::Watchdog};
+use core::sync::atomic::Ordering::Relaxed;
+
+use chip::{
+    gpio, time,
+    usb::{SPEAKER_FRAMES, Usb},
+    watchdog::Watchdog,
+};
 use pico_piano_core::{
     board::{BUTTON_PIN, KEY_COUNT, LOWEST_NOTE},
     debounce::{Button, ButtonEvent},
@@ -14,7 +20,7 @@ use pico_piano_core::{
 };
 
 use crate::{
-    audio_out::Audio,
+    audio_out::{Audio, STATS},
     hand_sensor::I2cBus,
     key_scanner::{KeyEvent, KeyScanner},
     piano_bank,
@@ -52,6 +58,9 @@ pub struct Piano<'a> {
     /// Console: this many more distance readings to print.
     pub show_readings: i32,
     pub pedal_down: bool,
+    pub answer: AnswerTime,
+    /// Milliseconds of sound received from the PC.
+    pub packets: u32,
 
     chosen: Settings, // set on the instrument itself, and remembered
     midi: MidiOut,
@@ -62,6 +71,7 @@ pub struct Piano<'a> {
     pc_connected: bool,
     pc_awake: bool,
     usb_bend: BendIn,
+    pc_heard: bool, // its sound goes to the speaker
     theremin: Theremin,
     theremin_notes: NoteSet, // sounding now
     theremin_changed: bool,  // a key moved: answer at once
@@ -96,6 +106,8 @@ impl<'a> Piano<'a> {
             pretend_hand: None,
             show_readings: 0,
             pedal_down: false,
+            answer: AnswerTime::default(),
+            packets: 0,
             chosen,
             midi: MidiOut::new(),
             button: Button::default(),
@@ -105,6 +117,7 @@ impl<'a> Piano<'a> {
             pc_connected: false,
             pc_awake: false,
             usb_bend: BendIn::new(),
+            pc_heard: false,
             theremin: Theremin::new(),
             theremin_notes: NoteSet::EMPTY,
             theremin_changed: false,
@@ -174,8 +187,12 @@ impl<'a> Piano<'a> {
                 return;
             }
         }
-        // With those sounds, a release still ends a note begun with another sound.
-        self.note(note, down, FROM_KEYS, time_us);
+        if self.sound == Sound::Pc && down {
+            self.answer.ask(time_us); // the PC makes the sound
+        } else {
+            // With those sounds, a release still ends a note begun with another sound.
+            self.note(note, down, FROM_KEYS, time_us);
+        }
         self.midi.note(note, down || self.theremin_notes.has(note));
     }
 
@@ -201,6 +218,7 @@ impl<'a> Piano<'a> {
             Sound::Piano => 72,
             Sound::Theremin => 84,
             Sound::Prisoner => 91,
+            Sound::Pc => 96,
         }));
     }
 
@@ -280,7 +298,7 @@ impl<'a> Piano<'a> {
             self.hand.update(&reading);
         }
         self.hand.tick(now_us);
-        if self.sound == Sound::Piano {
+        if matches!(self.sound, Sound::Piano | Sound::Pc) {
             self.pedal_by_hand = self.hand_pedal.update(&self.hand);
             self.update_pedal();
         }
@@ -375,7 +393,10 @@ impl<'a> Piano<'a> {
             }
             match (status & 0xF0, first) {
                 (0x90, note) if second != 0 => {
-                    self.audio.send(SynthEvent::UsbNote { note, velocity: second });
+                    // In that mode a program that sends the keys back would double its own sound.
+                    if self.sound != Sound::Pc {
+                        self.audio.send(SynthEvent::UsbNote { note, velocity: second });
+                    }
                 }
                 (0x80 | 0x90, note) => self.note(note, false, FROM_USB, 0),
                 (0xB0, 64) => self.set_usb_pedal(second >= 64),
@@ -388,5 +409,60 @@ impl<'a> Piano<'a> {
         }
         let usb = &mut self.usb;
         self.midi.flush(|packet| usb.send_midi(packet));
+    }
+
+    // ---- The PC's sound ----------------------------------------------------
+
+    pub fn poll_pc_sound(&mut self) {
+        let heard = self.sound == Sound::Pc && self.usb.speaker_open();
+        if heard != self.pc_heard {
+            self.pc_heard = heard;
+            self.audio.new_pc_session();
+        }
+        // Taken in any mode, so that nothing old is waiting when it is wanted.
+        let mut packet = [0; SPEAKER_FRAMES];
+        while let Some(samples) = self.usb.read_speaker(&mut packet) {
+            self.packets = self.packets.wrapping_add(1);
+            if heard {
+                self.audio.send_pc_sound(samples);
+                self.answer.listen(samples);
+            }
+        }
+    }
+}
+
+/// Measures how long the PC takes to answer a key with sound: from the key's movement until the sound
+/// reaches the amplifier. Only for a key pressed in silence, as otherwise nobody could tell the two apart.
+#[derive(Default)]
+pub struct AnswerTime {
+    asked_us: Option<u32>,
+    loud_us: u32,
+    pub last_us: u32,
+    pub longest_us: u32,
+}
+
+impl AnswerTime {
+    /// 1% of full scale, above the noise and reverb that a program may leave.
+    const LOUD: u16 = 328;
+
+    fn ask(&mut self, time_us: u32) {
+        const SILENCE_US: u32 = 200_000;
+        if time_us != 0 && self.asked_us.is_none() && time_us.wrapping_sub(self.loud_us) > SILENCE_US {
+            self.asked_us = Some(time_us);
+        }
+    }
+
+    fn listen(&mut self, samples: &[i16]) {
+        const PATIENCE_US: u32 = 1_000_000;
+        let now_us = time::now_us();
+        if samples.iter().any(|s| s.unsigned_abs() > Self::LOUD) {
+            self.loud_us = now_us;
+            if let Some(asked_us) = self.asked_us.take() {
+                self.last_us = now_us.wrapping_sub(asked_us) + STATS.pc.delay_us.load(Relaxed);
+                self.longest_us = self.longest_us.max(self.last_us);
+            }
+        }
+        // It plays nothing for this key.
+        self.asked_us.take_if(|asked_us| now_us.wrapping_sub(*asked_us) > PATIENCE_US);
     }
 }

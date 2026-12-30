@@ -8,7 +8,7 @@ pub const TABLE_PEAK: i32 = 16_000;
 /// One more than the size, for interpolation.
 pub type Table = [i16; TABLE_SIZE + 1];
 
-const fn sin(x: f64) -> f64 {
+pub(crate) const fn sin(x: f64) -> f64 {
     let x = if x > TAU / 2.0 { x - TAU } else { x };
     let (mut term, mut sum, mut n) = (x, x, 1.0);
     while n < 40.0 {
