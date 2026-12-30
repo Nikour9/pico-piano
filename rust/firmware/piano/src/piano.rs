@@ -59,6 +59,7 @@ pub struct Piano<'a> {
     hand_pedal: HandPedal,
     pedal_by_hand: bool,
     pedal_by_usb: bool, // or by the console
+    pc_connected: bool,
     pc_awake: bool,
     usb_bend: BendIn,
     theremin: Theremin,
@@ -101,6 +102,7 @@ impl<'a> Piano<'a> {
             hand_pedal: HandPedal::default(),
             pedal_by_hand: false,
             pedal_by_usb: false,
+            pc_connected: false,
             pc_awake: false,
             usb_bend: BendIn::new(),
             theremin: Theremin::new(),
@@ -351,15 +353,14 @@ impl<'a> Piano<'a> {
     }
 
     pub fn poll_midi(&mut self) {
-        let awake = self.usb.awake();
-        if awake != self.pc_awake {
-            self.pc_awake = awake;
-            if awake {
-                self.midi.start_again();
-            } else {
-                self.let_go_usb(); // it can no longer do so itself
-            }
+        let (connected, awake) = (self.usb.mounted(), self.usb.awake());
+        if connected && !self.pc_connected {
+            self.midi.new_pc();
         }
+        if self.pc_awake && !awake {
+            self.let_go_usb(); // it can no longer do so itself
+        }
+        (self.pc_connected, self.pc_awake) = (connected, awake);
         // With no room for more, the PC has to wait. Losing an event could leave the pedal down.
         while self.audio.has_room()
             && let Some([_, status, first, second]) = self.usb.read_midi()

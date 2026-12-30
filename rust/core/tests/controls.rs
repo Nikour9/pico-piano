@@ -325,9 +325,13 @@ fn a_new_pc_is_told_what_sounds() {
     midi.note(60, true);
     midi.pedal(true);
     flush(&mut midi);
-    midi.start_again();
-    let sent = flush(&mut midi);
-    assert_eq!(sent[sent.len() - 2..], [[0x0B, 0xB0, 64, 127], [0x09, 0x90, 60, 100]]);
+    midi.new_pc();
+    assert_eq!(flush(&mut midi), [[0x0B, 0xB0, 64, 127], [0x09, 0x90, 60, 100]]);
+    midi.pedal(false);
+    midi.note(60, false);
+    flush(&mut midi);
+    midi.new_pc();
+    assert!(flush(&mut midi).is_empty()); // nothing sounds: nothing to say
 }
 
 #[test]

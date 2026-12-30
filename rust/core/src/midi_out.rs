@@ -70,13 +70,16 @@ impl MidiOut {
         self.want = NoteSet::EMPTY;
         self.want_pedal = false;
         self.want_bend = Self::BEND_CENTRE;
-        self.start_again();
-    }
-    /// For a PC that has just appeared, and may know nothing or have missed something: silence, and then
-    /// everything as it is now.
-    pub fn start_again(&mut self) {
         self.panic_step = 0;
         self.panic_pending = true;
+        self.range_step = 0;
+    }
+    /// A PC that has just been connected knows nothing yet. It is told only what differs from silence:
+    /// Windows can get out of step if messages come before a program listens.
+    pub fn new_pc(&mut self) {
+        self.sent = NoteSet::EMPTY;
+        (self.sent_pedal, self.sent_bend) = (false, Self::BEND_CENTRE);
+        self.panic_pending = false;
         self.range_step = 0;
     }
 
