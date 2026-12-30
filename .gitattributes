@@ -1,2 +1,9 @@
 # Same line endings everywhere
 * text=auto eol=lf
+
+# The original C++ version, kept for comparison: not counted in GitHub's language figures
+/core/** linguist-vendored
+/firmware/** linguist-vendored
+/tests/** linguist-vendored
+/tools/render/** linguist-vendored
+/CMakeLists.txt linguist-vendored
