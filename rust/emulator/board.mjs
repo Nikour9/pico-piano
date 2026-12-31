@@ -1,6 +1,6 @@
 // The instrument on an emulated board: rp2040js, extended with what this firmware needs.
 // Two cores, the flash chip's own commands, the DMA checksum unit, exact I2S pacing, a keybed,
-// a VL53L0X, and a USB host that speaks serial and MIDI.
+// a VL53L0X, and a USB host that speaks serial and MIDI and plays sound.
 import fs from 'node:fs';
 import { RP2040 } from './node_modules/rp2040js/dist/esm/rp2040.js';
 import { RPPPB } from './node_modules/rp2040js/dist/esm/peripherals/ppb.js';
@@ -132,10 +132,11 @@ class Sensor {
 // The PC's end of the cable. As strict as a real one: a packet counts only if it was armed, and its
 // number (0, 1, 0, 1...) is the expected one. Otherwise it is lost, and reported as a problem.
 const FULL = 1 << 15, NUMBER = 1 << 13, STALL = 1 << 11, ARMED = 1 << 10, LENGTH = 0x3ff;
-const CONSOLE = 2, MIDI = 3;
+const CONSOLE = 2, MIDI = 3, SPEAKER = 4, SPEAKER_INTERFACE = 5;
 class UsbHost {
   constructor(board, usb) {
     Object.assign(this, { board, usb, text: '', midi: [], strings: {}, ready: false, resets: 0, listening: true, plugged: true });
+    this.frameUs = 1000; this.sound = null; this.turn = 1; this.lostSound = 0; // the turn is wherever an earlier program left it
     this.frameAt = 0; this.frame();
     this.forget();
     usb.onUSBEnabled = () => {};
@@ -145,6 +146,7 @@ class UsbHost {
     usb.handleSieCtrlWrite = (v) => { const was = usb.sieCtrl; write(v); if (v & 1 << 16 && !(was & 1 << 16)) usb.resetDevice(); };
     usb.DPRAMUpdated = (offset, value) => {
       if (offset < 0x80 || offset >= 0x100 || !(value & (ARMED | STALL))) return;
+      if ((offset - 0x80) >> 3 === SPEAKER) return; // served by the clock
       if (value & 1 << 26) board.problem('double buffering is not emulated');
       const ep = (offset - 0x80) >> 3, phase = board.micros - this.frameAt;
       if ((ep === CONSOLE || ep === MIDI) && !(offset & 4) && value & ARMED && phase > 805 && phase < 995)
@@ -156,10 +158,36 @@ class UsbHost {
   frame() {
     const usb = this.usb, read = usb.readUint32.bind(usb), MARK = 1 << 17;
     usb.readUint32 = (o) => { if (o === 0x48) { usb.intRaw &= ~MARK; usb.checkInterrupts(); } return read(o); };
-    const next = () => { this.frameAt = this.board.micros; usb.sofFrameNumber++; usb.intRaw |= MARK; usb.checkInterrupts(); this.board.after(1000, next); };
+    const next = () => { this.frameAt = this.board.micros; usb.sofFrameNumber++; usb.intRaw |= MARK; usb.checkInterrupts(); this.sendSound(); this.board.after(this.frameUs, next); };
     this.board.after(700, next);
   }
-  forget() { this.ready = false; this.jobs = []; this.job = null; this.number = { in: Array(16).fill(0), out: Array(16).fill(0) }; this.queue = { [CONSOLE]: [], [MIDI]: [] }; }
+  // Plays `wave`, a function from the sample's number to [left, right], and from then on nothing waits: a packet
+  // that finds no room is lost. `lateUs` is how far into its millisecond a packet comes.
+  async play_sound(wave, { lateUs = () => 40 } = {}) {
+    const ok = await this.control(1, 11, 1, SPEAKER_INTERFACE, 0);
+    this.sound = ok && { wave, lateUs, next: 0 };
+    return ok;
+  }
+  stop_sound() { this.sound = null; return this.control(1, 11, 0, SPEAKER_INTERFACE, 0); }
+  sendSound() {
+    const s = this.sound; if (!s) return;
+    this.board.after(s.lateUs(s.next), () => {
+      if (this.sound !== s) return;
+      const data = new DataView(new ArrayBuffer(192));
+      for (let i = 0; i < 48; i++) { const [l, r] = s.wave(s.next++, this.board.micros); data.setInt16(i * 4, l, true); data.setInt16(i * 4 + 2, r, true); }
+      const controlAt = 8 * SPEAKER + 4, at = 0x80 + controlAt + 2 * this.turn;
+      const endpoint = this.memory.getUint32(controlAt, true), half = this.memory.getUint16(at, true);
+      if (endpoint >>> 26 !== 0b111001) this.board.problem(`USB: speaker set up wrongly, ${endpoint.toString(16)}`);
+      if (!(half & ARMED)) { this.lostSound++; return; }
+      if ((half & LENGTH) < 192 || half & FULL || half & NUMBER) this.board.problem(`USB: speaker buffer armed wrongly, ${half.toString(16)}`);
+      if ((this.memory.getUint16(0x82 + controlAt, true) >> 11 & 3) !== 1) this.board.problem('USB: the second buffer is somewhere else');
+      this.board.rp.usbDPRAM.set(new Uint8Array(data.buffer), (endpoint & 0xffc0) + 256 * this.turn);
+      this.memory.setUint16(at, half & ~(ARMED | LENGTH) | FULL | 192, true);
+      this.turn ^= 1;
+      this.usb.indicateBufferReady(SPEAKER, true); this.board.rouse();
+    });
+  }
+  forget() { this.ready = false; this.sound = null; this.jobs = []; this.job = null; this.number = { in: Array(16).fill(0), out: Array(16).fill(0) }; this.queue = { [CONSOLE]: [], [MIDI]: [] }; }
   get memory() { return this.board.rp.usbDPRAMView; }
   bufferOf(ep, out) { return ep ? this.memory.getUint32(8 * ep + (out ? 4 : 0), true) & 0xffc0 : 0x100; }
   done(ep, out, at, control) {
@@ -230,7 +258,7 @@ class UsbHost {
     this.config = await descriptor(0x200, head[2] | head[3] << 8);
     this.windows = await descriptor(0x3ee, 18); // Windows asks for this one. Refusing is right.
     this.strings = {};
-    for (let i = 0; i <= 4; i++) this.strings[i] = await descriptor(0x300 + i, 255, i ? 0x409 : 0);
+    for (let i = 0; i <= 5; i++) this.strings[i] = await descriptor(0x300 + i, 255, i ? 0x409 : 0);
     await this.control(0, 9, 1, 0, 0);
     await this.lineCoding(115200);
     await this.terminal(true);

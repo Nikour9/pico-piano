@@ -14,6 +14,9 @@ use crate::theremin::Bend;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const BLOCK_FRAMES: usize = 64;
+/// The PC's sound is played in smaller pieces, so that less of it has to wait.
+pub const PIECE_FRAMES: usize = 16;
+pub const PIECES: usize = BLOCK_FRAMES / PIECE_FRAMES;
 pub const VOICE_COUNT: usize = 32;
 pub const DEFAULT_VOLUME: u8 = 50;
 
@@ -31,10 +34,12 @@ pub enum Sound {
     Piano,
     Theremin,
     Prisoner,
+    /// The keys only play the PC, and the speaker plays what the PC makes of it.
+    Pc,
 }
 
 impl Sound {
-    pub const ALL: [Self; 4] = [Self::Organ, Self::Piano, Self::Theremin, Self::Prisoner];
+    pub const ALL: [Self; 5] = [Self::Organ, Self::Piano, Self::Theremin, Self::Prisoner, Self::Pc];
 
     pub fn from_number(number: u8) -> Option<Self> {
         Self::ALL.get(usize::from(number)).copied()
@@ -330,12 +335,18 @@ pub struct Synth<'a> {
     lfo_phase: u32,
     delay_time: i32, // Q16 samples
 
+    master: Master,
+}
+
+/// What the whole mix goes through at the end.
+pub struct Master {
     volume_target: i32, // Q24
     volume: i32,        // Q24
     high_pass_1: i32,
     high_pass_2: i32,
     limiter_gain: i32, // Q12
     limiter_hold: u8,
+    piece: usize,
 }
 
 impl<'a> Synth<'a> {
@@ -367,12 +378,15 @@ impl<'a> Synth<'a> {
             delay_pos: 0,
             lfo_phase: 0,
             delay_time: 0,
-            volume_target: volume_gain(DEFAULT_VOLUME),
-            volume: volume_gain(DEFAULT_VOLUME),
-            high_pass_1: 0,
-            high_pass_2: 0,
-            limiter_gain: 1 << 12,
-            limiter_hold: 0,
+            master: Master {
+                volume_target: volume_gain(DEFAULT_VOLUME),
+                volume: volume_gain(DEFAULT_VOLUME),
+                high_pass_1: 0,
+                high_pass_2: 0,
+                limiter_gain: 1 << 12,
+                limiter_hold: 0,
+                piece: 0,
+            },
         }
     }
 
@@ -436,7 +450,7 @@ impl<'a> Synth<'a> {
                 }
             }
             SynthEvent::Chime(note) => self.note_on(note & 0x7F, 0, &CHIME, CHIME.gain),
-            SynthEvent::Volume(percent) => self.volume_target = volume_gain(percent),
+            SynthEvent::Volume(percent) => self.master.volume_target = volume_gain(percent),
             SynthEvent::UsbBend(up) => self.usb_bend.target = i32::from(up) << 8,
             // Notes already sounding keep the sound they started with.
             SynthEvent::SelectSound(sound) => match sound {
@@ -444,7 +458,7 @@ impl<'a> Synth<'a> {
                 Sound::Theremin => self.sound = &THEREMIN,
                 Sound::Prisoner => self.sound = &PRISONER,
                 Sound::Piano if self.piano_bank.is_some() => self.sound = &PIANO,
-                Sound::Piano => {}
+                Sound::Piano | Sound::Pc => {}
             },
             SynthEvent::Pedal(down) => {
                 self.pedal = down;
@@ -673,8 +687,81 @@ impl<'a> Synth<'a> {
         self.delay_pos = run.position;
     }
 
+    pub fn render(&mut self, out: &mut [i16; BLOCK_FRAMES]) {
+        let mut dry = [0; BLOCK_FRAMES];
+        self.mix(&mut dry, |_| {});
+        let reads_samples = self.reads_samples();
+        self.master.block(reads_samples, &mut dry, out);
+    }
+
+    pub fn master(&mut self) -> &mut Master {
+        &mut self.master
+    }
+
+    /// Everything before the volume. `between` is called often, for work that cannot wait until all is done.
+    pub fn mix(&mut self, dry: &mut Bus, mut between: impl FnMut(&mut Master)) {
+        let mut chorus = [0; BLOCK_FRAMES];
+        let mut lead = [0; BLOCK_FRAMES];
+        self.block = self.block.wrapping_add(1);
+        self.advance_bend();
+        let hand = Hand {
+            bend: self.bend.second,
+            usb_bend: self.usb_bend.second,
+            steady: self.bend_target.steady,
+            sway: self.sway,
+            lead_sway: self.lead_sway,
+        };
+        for v in self.voices.iter_mut().filter(|v| v.sounding()) {
+            let bus = if v.patch.chorus {
+                &mut chorus
+            } else if v.patch.lead {
+                &mut lead
+            } else {
+                &mut *dry
+            };
+            render_voice(v, bus, &hand, self.piano_bank.as_ref());
+            v.loud = v.last.abs().max(v.loud - (v.loud >> 7));
+            between(&mut self.master);
+        }
+        for (d, l) in zip(&mut *dry, &lead) {
+            *d += l;
+        }
+        self.space.process(&lead, dry);
+        between(&mut self.master);
+        self.apply_chorus(&chorus, dry);
+        if self.declick != 0 {
+            for d in dry {
+                *d += self.declick >> 8;
+                self.declick -= self.declick / 64;
+            }
+            if self.declick.abs() < 64 {
+                self.declick = 0;
+            }
+        }
+    }
+}
+
+impl Master {
+    /// It drops within these samples, and faster if a sudden peak comes early in them.
+    #[inline(always)]
+    fn limiter_slope<const N: usize>(before: i32, next: i32, bus: &[i32; N]) -> i32 {
+        const UNITY: i32 = 1 << 12;
+        const PART: usize = 8;
+        let mut slope = ((next - before) << 12) / N as i32;
+        if next < before {
+            for (i, part) in (0..).zip(bus.as_chunks::<PART>().0) {
+                let peak = part.iter().fold(0, |peak, s| s.abs().max(peak));
+                if ((peak >> 2) * (before >> 2)) >> 8 > Synth::CEILING {
+                    let fits = Synth::CEILING * UNITY / peak;
+                    slope = slope.min(((fits - before) << 12) / (PART as i32 * i + 1));
+                }
+            }
+        }
+        slope
+    }
+
     /// Volume, then a 90 Hz high-pass (the speaker cannot use what is below it), then a limiter.
-    fn master(&mut self, bus: &mut Bus, out: &mut [i16; BLOCK_FRAMES]) {
+    fn block(&mut self, reads_samples: bool, bus: &mut Bus, out: &mut [i16; BLOCK_FRAMES]) {
         let slope = (self.volume_target - self.volume).clamp(-ONE / 64, ONE / 64) / FRAMES;
         let mut run = FilterRun {
             volume: self.volume,
@@ -692,9 +779,9 @@ impl<'a> Synth<'a> {
         // itself, and then recovers. A held chord also beats: its peaks return a few times a second, and a
         // gain that comes up between them would growl. The piano only ever fades, so there it may follow.
         const UNITY: i32 = 1 << 12;
-        let (hold_blocks, recovery) = if self.reads_samples() { (30, 27) } else { (240, 9) }; // 40 or 320 ms
+        let (hold_blocks, recovery) = if reads_samples { (30, 27) } else { (240, 9) }; // 40 or 320 ms
         let before = self.limiter_gain;
-        let wanted = if peak > Self::CEILING { Self::CEILING * UNITY / peak } else { UNITY };
+        let wanted = if peak > Synth::CEILING { Synth::CEILING * UNITY / peak } else { UNITY };
         let mut next = before;
         if wanted <= before {
             next = wanted;
@@ -704,61 +791,49 @@ impl<'a> Synth<'a> {
         } else {
             next = wanted.min(before + recovery);
         }
-        // It drops within the block, and faster if a sudden peak comes early in it.
-        const PART: usize = 8;
-        let mut slope = ((next - before) << 12) / FRAMES;
-        if next < before {
-            for (i, part) in (0..).zip(bus.as_chunks::<PART>().0) {
-                let peak = part.iter().fold(0, |peak, s| s.abs().max(peak));
-                if ((peak >> 2) * (before >> 2)) >> 8 > Self::CEILING {
-                    let fits = Self::CEILING * UNITY / peak;
-                    slope = slope.min(((fits - before) << 12) / (PART as i32 * i + 1));
-                }
-            }
-        }
+        let slope = Self::limiter_slope(before, next, bus);
         loops::limit(&LimitRun { gain: before << 12, slope, lowest: next.min(before) << 12 }, bus, out);
         self.limiter_gain = next;
     }
 
-    pub fn render(&mut self, out: &mut [i16; BLOCK_FRAMES]) {
-        let mut chorus = [0; BLOCK_FRAMES];
-        let mut dry = [0; BLOCK_FRAMES];
-        let mut lead = [0; BLOCK_FRAMES];
-        self.block = self.block.wrapping_add(1);
-        self.advance_bend();
-        let hand = Hand {
-            bend: self.bend.second,
-            usb_bend: self.usb_bend.second,
-            steady: self.bend_target.steady,
-            sway: self.sway,
-            lead_sway: self.lead_sway,
+    /// The same for a piece of a block, at the same pace.
+    pub fn piece(&mut self, bus: &mut [i32; PIECE_FRAMES], out: &mut [i16; PIECE_FRAMES]) {
+        const UNITY: i32 = 1 << 12;
+        const MOST: i32 = ONE / 64 / PIECES as i32;
+        let slope = (self.volume_target - self.volume).clamp(-MOST, MOST) / PIECE_FRAMES as i32;
+        let mut run = FilterRun {
+            volume: self.volume,
+            slope,
+            low: [self.high_pass_1, self.high_pass_2],
+            highest: 0,
+            lowest: 0,
         };
-        for v in self.voices.iter_mut().filter(|v| v.sounding()) {
-            let bus = if v.patch.chorus {
-                &mut chorus
-            } else if v.patch.lead {
-                &mut lead
+        loops::plain::filter_any(&mut run, bus);
+        self.volume = if slope == 0 { self.volume_target } else { run.volume };
+        [self.high_pass_1, self.high_pass_2] = run.low;
+        let peak = run.highest.max(-run.lowest);
+        self.piece = (self.piece + 1) % PIECES;
+        let before = self.limiter_gain;
+        let wanted = if peak > Synth::CEILING { Synth::CEILING * UNITY / peak } else { UNITY };
+        let mut next = before;
+        if wanted <= before {
+            next = wanted;
+            self.limiter_hold = 240;
+        } else if self.piece == 0 {
+            // Holds and recovers once per block, as above.
+            if self.limiter_hold > 0 {
+                self.limiter_hold -= 1;
             } else {
-                &mut dry
-            };
-            render_voice(v, bus, &hand, self.piano_bank.as_ref());
-            v.loud = v.last.abs().max(v.loud - (v.loud >> 7));
-        }
-        for (d, l) in zip(&mut dry, &lead) {
-            *d += l;
-        }
-        self.space.process(&lead, &mut dry);
-        self.apply_chorus(&chorus, &mut dry);
-        if self.declick != 0 {
-            for d in &mut dry {
-                *d += self.declick >> 8;
-                self.declick -= self.declick / 64;
-            }
-            if self.declick.abs() < 64 {
-                self.declick = 0;
+                next = wanted.min(before + 9);
             }
         }
-        self.master(&mut dry, out);
+        let slope = Self::limiter_slope(before, next, bus);
+        loops::plain::limit_any(
+            &LimitRun { gain: before << 12, slope, lowest: next.min(before) << 12 },
+            bus,
+            out,
+        );
+        self.limiter_gain = next;
     }
 }
 

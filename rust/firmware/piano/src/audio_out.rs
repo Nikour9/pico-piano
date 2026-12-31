@@ -2,7 +2,7 @@
 use core::{
     mem::MaybeUninit,
     sync::atomic::{
-        AtomicBool, AtomicU32,
+        AtomicBool, AtomicI32, AtomicU32,
         Ordering::{Acquire, Relaxed, Release},
     },
 };
@@ -16,10 +16,12 @@ use chip::{
 };
 use pico_piano_core::{
     board::{BCLK_PIN, DATA_PIN},
+    loops::Bus,
+    pc_audio::{self, PcAudio, frames_to_us},
     sample_bank::SampleBank,
     space::Space,
     spsc_queue::{Consumer, Producer, SpscQueue},
-    synth::{BLOCK_FRAMES, SAMPLE_RATE, Synth, SynthEvent, VOICE_COUNT},
+    synth::{BLOCK_FRAMES, Master, PIECE_FRAMES, PIECES, SAMPLE_RATE, Synth, SynthEvent, VOICE_COUNT},
     theremin::Bend,
 };
 
@@ -37,6 +39,17 @@ pub struct Stats {
     pub peak: AtomicU32,
     pub voices: AtomicU32,
     pub reset_peaks: AtomicBool,
+    pub pc: PcStats,
+}
+
+/// The sound from the PC.
+pub struct PcStats {
+    pub playing: AtomicBool,
+    /// From the arrival of a sample to its turn at the amplifier.
+    pub delay_us: AtomicU32,
+    pub gaps: AtomicU32,
+    /// How much faster its clock runs, in millionths.
+    pub drift_ppm: AtomicI32,
 }
 
 pub static STATS: Stats = Stats {
@@ -49,6 +62,12 @@ pub static STATS: Stats = Stats {
     peak: AtomicU32::new(0),
     voices: AtomicU32::new(0),
     reset_peaks: AtomicBool::new(false),
+    pc: PcStats {
+        playing: AtomicBool::new(false),
+        delay_us: AtomicU32::new(0),
+        gaps: AtomicU32::new(0),
+        drift_ppm: AtomicI32::new(0),
+    },
 };
 
 /// An event, and when its key moved. Zero: not worth measuring.
@@ -59,6 +78,11 @@ struct Timed {
 }
 
 static EVENTS: SpscQueue<Timed, QUEUE> = SpscQueue::new();
+type PcSound = Consumer<'static, i16, { pc_audio::QUEUE }>;
+static PC_SOUND: SpscQueue<i16, { pc_audio::QUEUE }> = SpscQueue::new();
+/// Changes whenever the PC's sound may stop or start for a good reason.
+static PC_SESSION: AtomicU32 = AtomicU32::new(0);
+static PC_HEARD: AtomicBool = AtomicBool::new(false);
 static LOST_EVENT: AtomicBool = AtomicBool::new(false);
 static BEND: AtomicU32 = AtomicU32::new(0);
 /// Events carried out, up to and including the last block.
@@ -78,6 +102,7 @@ pub struct Parts {
 /// Core 0's end.
 pub struct Audio {
     events: Producer<'static, Timed, QUEUE>,
+    pc_sound: Producer<'static, i16, { pc_audio::QUEUE }>,
     sent: u32,
 }
 
@@ -85,6 +110,7 @@ impl Audio {
     pub fn start(parts: Parts, piano: Option<SampleBank>) -> Self {
         static SPACE: TakeOnce<Space> = TakeOnce::new(Space::new());
         static SYNTH: TakeOnce<MaybeUninit<Synth>> = TakeOnce::new(MaybeUninit::uninit());
+        static PC: TakeOnce<PcAudio> = TakeOnce::new(PcAudio::new());
         static STACK: Stack<1024> = Stack::new();
 
         let synth = SYNTH.take().write(Synth::new(SPACE.take()));
@@ -92,13 +118,14 @@ impl Audio {
             synth.set_piano(bank);
         }
         let (producer, consumer) = EVENTS.split();
+        let (pc_producer, pc_sound) = PC_SOUND.split();
         let Parts { dma, pio, mut ppb, mut psm, mut sio } = parts;
         let core1 =
             Core1 { synth, events: consumer, taken: 0, usual: CYCLES_PER_BLOCK, fetcher: Fetcher::new(&dma) };
         Multicore::new(&mut psm, &mut ppb, &mut sio.fifo).cores()[1]
-            .spawn(STACK.take().expect("one audio core"), move || core1.run(&dma, &pio))
+            .spawn(STACK.take().expect("one audio core"), move || core1.run(PC.take(), pc_sound, &dma, &pio))
             .expect("the second core answers");
-        Self { events: producer, sent: 0 }
+        Self { events: producer, pc_sound: pc_producer, sent: 0 }
     }
 
     pub fn send(&mut self, event: SynthEvent) {
@@ -131,6 +158,22 @@ impl Audio {
         BEND.store(bend.pack(), Relaxed);
     }
 
+    /// Sound from the PC, one channel. The whole packet is dropped if the queue is full, which only happens
+    /// while core 1 does not play.
+    pub fn send_pc_sound(&mut self, samples: &[i16]) {
+        if self.pc_sound.room() >= samples.len() {
+            for &sample in samples {
+                self.pc_sound.push(sample);
+            }
+        }
+    }
+
+    /// Whatever the PC's sound does next, it is on purpose.
+    pub fn new_pc_session(&mut self, heard: bool) {
+        PC_HEARD.store(heard, Relaxed);
+        PC_SESSION.store(PC_SESSION.load(Relaxed).wrapping_add(1), Relaxed);
+    }
+
     /// Hangs core 1 for good, to test that the watchdog notices.
     pub fn freeze_for_test(&mut self) {
         FREEZE.store(true, Relaxed);
@@ -161,9 +204,12 @@ const EVENT: u32 = 2_500;
 const RESERVE: u32 = 20_000;
 /// Rendering starts so late that this many new notes still fit.
 const NEW_NOTES: u32 = 5;
+/// Frames before its turn that a piece of the PC's sound is made. It must cover the longest step of
+/// `Synth::mix`, or an event, then the piece itself, and something to spare.
+const PIECE_LEAD: u32 = 10;
 
 impl Core1 {
-    fn run(mut self, dma: &pac::DMA, pio: &pac::PIO0) -> ! {
+    fn run(mut self, pc: &'static mut PcAudio, mut pc_sound: PcSound, dma: &pac::DMA, pio: &pac::PIO0) -> ! {
         // SAFETY: each core has its own; this one is core 1's, and nothing else here uses it.
         let mut counter = unsafe { Peripherals::steal() }.SYST;
         counter.set_clock_source(SystClkSource::Core);
@@ -173,6 +219,9 @@ impl Core1 {
 
         let mut output = Output::start(dma, pio);
         loop {
+            if PC_HEARD.load(Relaxed) {
+                self.play_pc(pc, &mut pc_sound, &mut output);
+            }
             let block = output.wait();
             // The later it starts, the newer the keys it hears.
             let known = self.usual + self.usual / 8 + RESERVE;
@@ -182,12 +231,7 @@ impl Core1 {
         }
     }
 
-    /// `spare`: cycles for whatever is new.
-    fn render(&mut self, block: &mut [u32; BLOCK_FRAMES], mut spare: u32) {
-        while FREEZE.load(Relaxed) {
-            asm::nop();
-        }
-        let begin = SYST::get_current();
+    fn reset_peaks() {
         if STATS.reset_peaks.load(Relaxed) {
             for peak in [&STATS.max_cycles, &STATS.max_wait_us, &STATS.peak] {
                 peak.store(0, Relaxed);
@@ -195,7 +239,11 @@ impl Core1 {
             STATS.least_spare.store(CYCLES_PER_BLOCK, Relaxed);
             STATS.reset_peaks.store(false, Relaxed);
         }
+    }
 
+    /// Carries out what has been asked of the synth. `spare`: cycles for whatever is new.
+    #[inline(always)]
+    fn hear(&mut self, mut spare: u32, mut between: impl FnMut(&mut Master)) {
         // A flood from the PC is spread over several blocks, so that the sound is never late.
         const MOST_EVENTS: usize = 32;
         let mut drained = false;
@@ -222,6 +270,7 @@ impl Core1 {
             spare = spare.saturating_sub(if costly { NEW_VOICE } else { EVENT });
             self.synth.handle(event);
             self.taken = self.taken.wrapping_add(1);
+            between(self.synth.master());
         }
         // Only after the last one: a waiting note could have lost its end.
         if drained && LOST_EVENT.load(Acquire) {
@@ -229,6 +278,26 @@ impl Core1 {
             self.synth.handle(SynthEvent::AllOff);
         }
         self.synth.set_bend(Bend::unpack(BEND.load(Relaxed)));
+    }
+
+    fn report(&mut self, cycles: u32) {
+        self.usual = cycles;
+        STATS.last_cycles.store(cycles, Relaxed);
+        raise(&STATS.max_cycles, cycles);
+        STATS.voices.store(self.synth.active_voices() as u32, Relaxed);
+        READS_SAMPLES.store(self.synth.reads_samples(), Relaxed);
+        FINISHED.store(self.taken, Release); // last: vouches for the line above
+        STATS.blocks.store(STATS.blocks.load(Relaxed).wrapping_add(1), Relaxed);
+    }
+
+    /// `spare`: cycles for whatever is new.
+    fn render(&mut self, block: &mut [u32; BLOCK_FRAMES], spare: u32) {
+        while FREEZE.load(Relaxed) {
+            asm::nop();
+        }
+        let begin = SYST::get_current();
+        Self::reset_peaks();
+        self.hear(spare, |_| {});
 
         let mut samples = [0i16; BLOCK_FRAMES];
         self.fetcher.start(self.synth.upcoming());
@@ -242,14 +311,125 @@ impl Core1 {
         }
 
         let cycles = begin.wrapping_sub(SYST::get_current()) & 0x00FF_FFFF; // it counts down
-        self.usual = cycles;
-        STATS.last_cycles.store(cycles, Relaxed);
-        raise(&STATS.max_cycles, cycles);
         raise(&STATS.peak, peak.into());
-        STATS.voices.store(self.synth.active_voices() as u32, Relaxed);
-        READS_SAMPLES.store(self.synth.reads_samples(), Relaxed);
-        FINISHED.store(self.taken, Release); // last: vouches for the line above
-        STATS.blocks.store(STATS.blocks.load(Relaxed).wrapping_add(1), Relaxed);
+        self.report(cycles);
+    }
+
+    /// Plays the PC's sound for as long as it is wanted. It is made a piece at a time, just before its turn,
+    /// while the synth's part, the chimes, is ready a whole block ahead.
+    fn play_pc(&mut self, pc: &mut PcAudio, sound: &mut PcSound, output: &mut Output) {
+        // The block before has been filled already. During its turn the synth gets ahead.
+        let block = 1 - output.wait();
+        let mut player = Pieces { pc, sound, output, block, done: PIECES, rested: 0 };
+        let mut now: Bus = [0; BLOCK_FRAMES];
+        loop {
+            while FREEZE.load(Relaxed) {
+                asm::nop();
+            }
+            let begin = SYST::get_current();
+            Self::reset_peaks();
+            player.rested = 0;
+            let mut next: Bus = [0; BLOCK_FRAMES];
+            self.mix(&mut next, |master| player.play_if_due(&now, master));
+            while player.done < PIECES {
+                player.rest();
+                player.play_if_due(&now, self.synth.master());
+            }
+            self.report((begin.wrapping_sub(SYST::get_current()) & 0x00FF_FFFF) - player.rested);
+            player.report();
+            now = next;
+            (player.block, player.done) = (1 - player.block, 0);
+            if !PC_HEARD.load(Relaxed) && !player.pc.playing() {
+                break;
+            }
+        }
+        while player.done < PIECES {
+            player.play(&now, self.synth.master());
+            player.done += 1;
+        }
+        player.output.forget();
+        player.report();
+    }
+
+    /// The synth alone, before the volume.
+    fn mix(&mut self, dry: &mut Bus, mut between: impl FnMut(&mut Master)) {
+        let known = self.usual + self.usual / 8 + RESERVE;
+        self.hear(CYCLES_PER_BLOCK.saturating_sub(known), &mut between);
+        self.fetcher.start(self.synth.upcoming());
+        self.synth.mix(dry, between);
+        self.fetcher.wait(); // before the flash can count as free
+    }
+}
+
+/// The PC's sound on its way to the amplifier.
+struct Pieces<'a, 'b> {
+    pc: &'a mut PcAudio,
+    sound: &'a mut PcSound,
+    output: &'a mut Output<'b>,
+    /// The block being filled, and how many of its pieces are.
+    block: usize,
+    done: usize,
+    /// Cycles spent waiting.
+    rested: u32,
+}
+
+impl Pieces<'_, '_> {
+    /// Frames until the next piece is needed. More than a block: it is late.
+    fn due(&self) -> u32 {
+        self.output.frames_until(self.block * BLOCK_FRAMES + self.done * PIECE_FRAMES)
+    }
+    fn is_due(&self) -> bool {
+        !(PIECE_LEAD + 1..=BLOCK_FRAMES as u32).contains(&self.due())
+    }
+
+    fn rest(&mut self) {
+        let begin = SYST::get_current();
+        while !self.is_due() {}
+        self.rested += begin.wrapping_sub(SYST::get_current()) & 0x00FF_FFFF;
+    }
+
+    #[inline(never)]
+    fn play_if_due(&mut self, synth: &Bus, master: &mut Master) {
+        if self.done < PIECES && self.is_due() {
+            self.play(synth, master);
+            let left = self.due();
+            self.done += 1;
+            if left > PIECE_LEAD {
+                self.output.count_late();
+            } else {
+                let left = left * (CPU_HZ / SAMPLE_RATE);
+                STATS.least_spare.store(STATS.least_spare.load(Relaxed).min(left), Relaxed);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn play(&mut self, synth: &Bus, master: &mut Master) {
+        let mut line = [0; PIECE_FRAMES];
+        self.pc.render(self.sound, PC_SESSION.load(Relaxed), &mut line);
+        let at = self.done * PIECE_FRAMES;
+        for (l, s) in line.iter_mut().zip(&synth[at..]) {
+            *l += s;
+        }
+        let mut samples = [0; PIECE_FRAMES];
+        master.piece(&mut line, &mut samples);
+        let mut peak = 0;
+        for (out, sample) in self.output.block(self.block)[at..].iter_mut().zip(samples) {
+            let bits = u32::from(sample as u16);
+            *out = bits << 16 | bits; // same signal left and right
+            peak = peak.max(sample.unsigned_abs());
+        }
+        raise(&STATS.peak, peak.into());
+        self.output.written(self.block);
+    }
+
+    fn report(&self) {
+        let playing = self.pc.playing();
+        let delay_us = frames_to_us(self.pc.delay() + PIECE_LEAD as usize);
+        STATS.pc.playing.store(playing, Relaxed);
+        STATS.pc.delay_us.store(if playing { delay_us } else { 0 }, Relaxed);
+        STATS.pc.gaps.store(self.pc.gaps(), Relaxed);
+        STATS.pc.drift_ppm.store(self.pc.drift_ppm(), Relaxed);
     }
 }
 
@@ -410,6 +590,32 @@ impl<'a> Output<'a> {
                 return left;
             }
         }
+    }
+
+    /// Frames until the hardware comes to this place in the two blocks.
+    fn frames_until(&self, place: usize) -> u32 {
+        const FRAMES: u32 = BLOCK_FRAMES as u32;
+        let playing = || usize::from(!self.dma.ch(0).ch_ctrl_trig().read().busy().bit());
+        loop {
+            let block = playing();
+            let left = self.dma.ch(block).ch_trans_count().read().bits();
+            // Not at the very moment when one block hands over to the other.
+            if left != 0 && playing() == block {
+                let at = (block as u32 + 1) * FRAMES - left;
+                return (place as u32).wrapping_sub(at) % (2 * FRAMES);
+            }
+        }
+    }
+
+    /// The hardware will read it, whatever the compiler thinks.
+    fn written(&mut self, block: usize) {
+        core::hint::black_box(&mut self.blocks[block]);
+    }
+
+    /// The next `wait` is for the block playing now.
+    fn forget(&self) {
+        // SAFETY: clears just these flags.
+        self.dma.intr().write(|w| unsafe { w.bits(BOTH) });
     }
 
     fn block(&mut self, index: usize) -> &mut [u32; BLOCK_FRAMES] {

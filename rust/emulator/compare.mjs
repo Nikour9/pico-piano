@@ -10,15 +10,16 @@ import { makeBank } from './bank.mjs';
 const [bootrom, a, b, sound, seed] = process.argv.slice(2);
 const SOUNDS = ['organ', 'piano', 'theremin', 'prisoner'];
 
-async function perform(uf2, turns, later = 0) {
+async function perform(uf2, later = 0) {
   const board = new Board({ bootrom, uf2: [uf2], bank: makeBank() });
-  // Just after a block has been handed over, so there is a whole block's time to take the event in.
-  const at = async (block) => { const from = (block + later) * 64; while (board.audio.length < from + 6) { board.run(board.audio.length < from - 60 ? 250 : 20); await null; await null; await null; } };
+  // Well before core 1 looks for events, so that a few cycles more or less do not move one to another block.
+  const at = async (block) => { const from = (block + later) * 64; while (board.audio.length < from - 14) { board.run(board.audio.length < from - 60 ? 250 : 20); await null; await null; await null; } };
   let block = 150, state = seed * 2654435761 >>> 0;
   const random = (n) => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; state >>>= 0; return state % n; };
   await at(block);
   if (!board.usb.ready) throw new Error('USB not ready');
-  for (let i = 0; i < turns; i++) { await at((block += 2)); board.usb.send('s\n'); }
+  // The bank is there, so the board starts with the piano. Not every version has the same sounds in between.
+  for (let i = 0, now = 'piano'; i < 5; i++) { if (now !== sound) board.usb.send('s\n'); await at((block += 8)); now = board.usb.text.match(/.*sound (\w+)/s)?.[1] ?? now; }
   const held = [];
   for (let i = 0; i < 90; i++) {
     await at((block += 1 + random(18)));
@@ -36,12 +37,10 @@ async function perform(uf2, turns, later = 0) {
 }
 
 if (sound !== undefined) {
-  // The bank is there, so the board starts with the piano.
-  const turns = (SOUNDS.indexOf(sound) + 3) % 4;
-  const one = await perform(a, turns), first = (x) => one.audio.findIndex((s, i) => s !== x.audio[i]);
-  let two = await perform(b, turns), differ = first(two), sooner = '';
+  const one = await perform(a), first = (x) => one.audio.findIndex((s, i) => s !== x.audio[i]);
+  let two = await perform(b), differ = first(two), sooner = '';
   if (differ >= 0) {
-    const again = await perform(b, turns, 1), at = first(again);
+    const again = await perform(b, 1), at = first(again);
     if (at < 0) { two = again; differ = at; sooner = ', the second one block sooner'; }
   }
   const loud = one.audio.reduce((m, s) => Math.max(m, Math.abs(s)), 0);

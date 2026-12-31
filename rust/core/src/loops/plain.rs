@@ -94,6 +94,12 @@ pub fn chorus(run: &mut ChorusRun, delay: &mut [i32; DELAY_SIZE], input: &Bus, m
 
 #[inline(never)]
 pub fn filter(run: &mut FilterRun, bus: &mut Bus) {
+    filter_any(run, bus);
+}
+
+/// `filter` for any number of samples.
+#[inline(always)]
+pub fn filter_any<const N: usize>(run: &mut FilterRun, bus: &mut [i32; N]) {
     const SHIFT: i32 = 7; // 90 Hz: the speaker cannot use what is below it
     let FilterRun { mut volume, slope, low: [mut low_1, mut low_2], .. } = *run;
     let (mut highest, mut lowest) = (0, 0);
@@ -113,6 +119,12 @@ pub fn filter(run: &mut FilterRun, bus: &mut Bus) {
 
 #[inline(never)]
 pub fn limit(run: &LimitRun, bus: &Bus, out: &mut [i16; BLOCK_FRAMES]) {
+    limit_any(run, bus, out);
+}
+
+/// `limit` for any number of samples.
+#[inline(always)]
+pub fn limit_any<const N: usize>(run: &LimitRun, bus: &[i32; N], out: &mut [i16; N]) {
     let LimitRun { mut gain, slope, lowest } = *run;
     for (o, s) in zip(out, bus) {
         gain = (gain + slope).max(lowest);

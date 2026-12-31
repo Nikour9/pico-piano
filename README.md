@@ -7,6 +7,8 @@ never crackle, hang or leave a note stuck, and it must respond at once.
 - **49 keys, 32 notes at once**, with keys scanned 4,000 times a second
 - **Four sounds:** Piano (samples built from a string model and real hammer noise), Theremin, Prisoner (after the
   Prisoner's instrument in *Outer Wilds: Echoes of the Eye*) and Organ
+- **A speaker and keyboard for the PC:** in the PC mode the keys play a program on the PC, and its sound comes out of the
+  instrument's own speaker, about 10 ms after the key
 - **A hand in the air as a controller:** a distance sensor is the Piano's sustain pedal and slides the
   Theremin's and Prisoner's notes and chords by up to an octave
 - **USB-MIDI both ways**, including sustain pedal, pitch bend and, for piano notes from the PC, how hard they are played
@@ -20,14 +22,16 @@ never crackle, hang or leave a note stuck, and it must respond at once.
 | 32 Prisoner notes started at once, with reverb | 61% of the audio core |
 | Missed audio blocks under that load | 0 |
 | Longest wait from a key event to its audio being rendered | about 1.3 ms |
+| [PC mode](#playing-the-pc), from key to sound through the PC, with a buffer of 5 ms | 10 ms on average, 12.5 ms at most |
 | Distance readings | 59 per second |
 | Pause of the main loop for saving settings | 0.2 ms |
 | Sound back after a hang of either core, forced on purpose | about 0.8 s, with volume and sound restored |
 
 On the emulated board, a key was heard 1.7 ms after it closed on average, and 2.6 ms at most.
 
-**Status:** all four sounds, hand control and saved settings work. Still to be tested on the board: unplugging the sensor
-while playing, a run of several hours, and MIDI notes played right after plugging in, before a program on the PC listens.
+**Status:** all four sounds, the PC mode, hand control and saved settings work. Still to be tested on the board: unplugging
+the sensor while playing, a run of several hours, and MIDI notes played right after plugging in, before a program on the PC
+listens.
 
 The firmware began in C++ and was then rewritten in Rust. The [original](#the-original-c-version) has its own branch.
 
@@ -37,7 +41,7 @@ The firmware began in C++ and was then rewritten in Rust. The [original](#the-or
 
 | Action | Result |
 |---|---|
-| Tap | Next sound: Piano, Theremin, Prisoner, Organ. Each has its own chime |
+| Tap | Next sound: Piano, Theremin, Prisoner, PC, Organ. Each has its own chime |
 | Hold, and press the top key | Volume up |
 | Hold, and press the key just below it | Volume down |
 | Hold for 1 s | Panic: silence everything |
@@ -62,6 +66,40 @@ less than 10, the next start is at 10, so the instrument never seems dead.
 - The vibrato is on all the time, except with a hand in the far zone, from 36 cm outwards. Notes fade into a large room.
 - It is synthesised in code from measurements of the game's music. No audio from the game is used or included.
 
+**PC.** The keys play a program on the PC, and the instrument is its speaker. See below.
+
+## Playing the PC
+In the PC mode the instrument makes no sound of its own, apart from its chimes. The keys go to the PC over USB-MIDI, along with
+the hand as a sustain pedal. Whatever the PC plays to **MT-68 Speaker** comes out of the instrument. The button and the top two
+keys still set the volume. In the other modes the PC's sound is ignored. No driver is needed.
+
+How soon you hear a key depends on the way the sound takes through Windows:
+
+| Way | From key to sound, on one PC |
+|---|---|
+| The usual one, which browsers take too | 80 ms or more |
+| ASIO or "WASAPI exclusive", buffer of 5 ms | 10 ms, of which the board needs about 3 |
+
+**With ASIO,** for programs on the PC such as Surge XT:
+1. Install [ASIO4ALL](https://asio4all.org/). Close browsers and whatever else plays sound, as it needs the speaker to itself.
+2. In the program's audio settings choose *ASIO4ALL v2*, and open its control panel from there.
+3. In the panel switch on *MT-68 Speaker* and nothing else, select it, and set the buffer to 256 samples.
+4. Back in the program, choose 48000 Hz, tick the speaker as output, and tick *MT-68 Piano* as MIDI input. Some programs call
+   that input *MT-68 Speaker* too.
+5. If it crackles, take a larger buffer. If not, try a smaller one.
+
+**In a browser,** such as BandLab: make *MT-68 Speaker* the output of Windows, and allow the page to use MIDI. ASIO does not work
+there.
+
+**If something is wrong**
+- *No sound from the keys:* no program is answering. Check its MIDI input and its output.
+- *The PC has fallen silent:* Windows may make a newly found speaker its default. Choose your usual one again in the sound
+  settings. Windows remembers that.
+- *It crackles, or feels slow:* send `i` to the [console](#console) and look at its last line. `answer` is the time from key to
+  sound in microseconds, for keys pressed after a moment of silence. `missing` counts the milliseconds in which the PC sent
+  nothing, and `gaps` the holes this left. Holes of up to 5 ms are filled, so most go by unnoticed. If neither grows, the sound
+  was already broken when it left the PC. `r` starts these figures afresh.
+
 ## Hardware
 
 | Part | Connection |
@@ -84,6 +122,7 @@ itself. [More on this](rust/README.md#building), also for other systems.
 | `scripts\build.ps1 rust` | Run the PC tests and build the firmware |
 | `scripts\flash.ps1 rust\target\piano.uf2` | Flash it over USB, no BOOT button needed |
 | `scripts\midi_check.ps1` | Test keys, pedal, theremin and USB-MIDI on the connected board |
+| `scripts\speaker_check.ps1` | Play a tone from the PC through the instrument and check that nothing breaks off |
 | `scripts\settings_check.ps1` | Test on the board that volume and sound survive restarts and hangs of either core |
 | `scripts\buzz_test.ps1` | Play test chords from the PC to locate a buzz |
 | `scripts\serial.ps1 -Send i` | Send a console command and print the reply |
@@ -124,6 +163,11 @@ cargo run --release -p render -- ../build/piano/rich.bin ../build/piano/demo.txt
   and retries after a fault.
 - **Saving never disturbs the sound.** The flash cannot be read while it is written, so a save waits until the audio core
   confirms that it is playing no recording. It takes about 0.2 ms. The slow erasing happens only at power-on.
+- **The PC's sound cannot drift away.** The clocks of PC and board never agree exactly, so the board reads the sound a few
+  millionths faster or slower than it comes, and calculates the samples in between. That holds the delay from the USB port to the
+  amplifier at about 2 ms for as long as it plays. The sound is made in pieces of 16 samples, each 0.2 ms before its turn.
+- **A PC that skips a few milliseconds is covered for.** The board fills the hole with the sound just before it. If that happens
+  often, the queue grows by a millisecond at a time until it no longer matters, and shrinks again after two quiet minutes.
 - **MIDI out sends the difference** between what should sound and what the PC was told, so a stalled PC cannot leave a note stuck.
 
 | Folder | Contents |

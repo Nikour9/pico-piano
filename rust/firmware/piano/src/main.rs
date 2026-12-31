@@ -96,6 +96,7 @@ extern "C" fn main() -> ! {
         sensor.update(sensor_script.as_mut(), now_us);
         piano.poll_hand(sensor.take());
         piano.poll_midi();
+        piano.poll_pc_sound();
         console.poll(&mut piano);
         piano.poll_bank_check();
         piano.poll_settings();

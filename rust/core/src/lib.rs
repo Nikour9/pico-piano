@@ -11,6 +11,7 @@ pub mod keymap;
 pub mod loops;
 pub mod midi_in;
 pub mod midi_out;
+pub mod pc_audio;
 pub mod sample_bank;
 pub mod settings;
 pub mod space;
