@@ -22,7 +22,7 @@ never crackle, hang or leave a note stuck, and it must respond at once.
 | 32 Prisoner notes started at once, with reverb | 61% of the audio core |
 | Missed audio blocks under that load | 0 |
 | Longest wait from a key event to its audio being rendered | about 1.3 ms |
-| PC mode, from key to sound with an instant answer from the PC and its smallest clean buffer (5 ms, WASAPI exclusive) | 12 ms on average, 14 ms at most |
+| PC mode, from key to sound with an instant answer from the PC and a buffer of 5 ms (WASAPI exclusive) | 10 ms on average, 12.5 ms at most |
 | Distance readings | 59 per second |
 | Pause of the main loop for saving settings | 0.2 ms |
 | Sound back after a hang of either core, forced on purpose | about 0.8 s, with volume and sound restored |
@@ -72,7 +72,7 @@ less than 10, the next start is at 10, so the instrument never seems dead.
   set the volume. Without a program that answers, the keys are silent.
 - For a short delay, let the program reach the speaker directly, through [ASIO4ALL](https://asio4all.org/) or "WASAPI exclusive",
   at 48 kHz, with as small a buffer as plays without crackling. The usual Windows path took
-  80 ms from key to sound on one PC, a direct one with a buffer of 5 ms (240 samples) 12 ms.
+  80 ms from key to sound on one PC, a direct one with a buffer of 5 ms (240 samples) 10 ms.
 - To see the delay, press a few keys, each after a moment of silence, and send `i` to the [console](#console): `answer` is the time from
   the key to the sound. The board's own share is about 3 ms. If `missing` grows, the PC sometimes sent nothing: its buffer is too small.
   `gaps` counts the holes this left in the sound. The board fills holes of up to 5 ms, so most go by unnoticed. `r` starts these figures afresh.
