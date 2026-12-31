@@ -6,7 +6,7 @@ same saved settings and piano samples and shows up as the same USB device, plus 
 
 It runs directly on the hardware, without an operating system or async framework, as the C++ does.
 
-Only this version has the [PC mode](../README.md#playing-it), and with it a USB speaker.
+Only this version has the [PC mode](../README.md#playing-the-pc), and with it a USB speaker.
 
 ## Building
 Install [rustup](https://rustup.rs). It fetches the right compiler by itself, and the firmware needs nothing else: no Pico
