@@ -141,6 +141,10 @@ impl Usb {
     /// Does all the work of the port. Call from the main loop.
     pub fn poll(&mut self) {
         self.port.frame.watch();
+        // The speaker looks at its buffers themselves. A mark left here, by a packet that came just as the PC
+        // closed the stream, would keep the driver from ever noticing that the PC falls asleep.
+        // SAFETY: a write that clears this one mark and nothing else.
+        unsafe { (*pac::USBCTRL_REGS::ptr()).buff_status().write(|w| w.bits(1 << Speaker::CONTROL)) };
         self.device.poll(&mut [&mut self.port]);
         match self.device.state() {
             UsbDeviceState::Configured => self.port.configured = true,
@@ -380,7 +384,6 @@ impl Speaker {
                 let [left, right] = packet.add(i).read_volatile();
                 *frame = ((i32::from(left) + i32::from(right)) >> 1) as i16;
             }
-            (*pac::USBCTRL_REGS::ptr()).buff_status().write(|w| w.bits(1 << Self::CONTROL));
             count
         };
         Self::give(buffer);

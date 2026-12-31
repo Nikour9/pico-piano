@@ -90,7 +90,7 @@ impl Console {
             b'r' => {
                 STATS.reset_peaks.store(true, Relaxed);
                 piano.max_loop_us = 0;
-                piano.answer.longest_us = 0;
+                (piano.answer.last_us, piano.answer.longest_us) = (0, 0);
                 piano.missing = 0;
                 piano.usb.print(format_args!("peaks reset\n"));
             }

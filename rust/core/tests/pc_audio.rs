@@ -6,10 +6,10 @@ use common::{Random, level_at};
 use pico_piano_core::loops::Bus;
 use pico_piano_core::pc_audio::{PcAudio, QUEUE};
 use pico_piano_core::spsc_queue::{Producer, SpscQueue};
-use pico_piano_core::synth::{BLOCK_FRAMES, Sound, SynthEvent};
+use pico_piano_core::synth::{BLOCK_FRAMES, PIECE_FRAMES, Sound, SynthEvent};
 use std::f64::consts::TAU;
 
-const BLOCK_MS: f64 = 4.0 / 3.0;
+const PIECE_MS: f64 = 1.0 / 3.0;
 
 /// A PC that plays a tone.
 struct Pc {
@@ -65,18 +65,18 @@ impl Rig {
         pc.plan();
         Self { pc, player: PcAudio::new(), input, session: 1, now_ms: 0.0, audio: Vec::new(), longest: 0 }
     }
-    fn block(&mut self) -> bool {
-        self.now_ms += BLOCK_MS;
+    fn piece(&mut self) -> bool {
+        self.now_ms += PIECE_MS;
         self.pc.send_until(self.now_ms);
-        let mut out: Bus = [0; BLOCK_FRAMES];
+        let mut out = [0; PIECE_FRAMES];
         let playing = self.player.render(&mut self.input, self.session, &mut out);
         self.longest = self.longest.max(self.input.waiting());
         self.audio.extend(out);
         playing
     }
     fn run(&mut self, seconds: f64) {
-        for _ in 0..(seconds * 750.0) as usize {
-            self.block();
+        for _ in 0..(seconds * 3000.0) as usize {
+            self.piece();
         }
     }
 }
@@ -101,8 +101,8 @@ fn clocks_that_disagree_never_break_the_sound() {
         r.run(120.0);
         assert!(r.player.playing() && r.player.gaps() == 0, "{ppm}");
         assert!((f64::from(r.player.drift_ppm()) - ppm).abs() < 60.0, "{ppm}: {}", r.player.drift_ppm());
-        // 1.3 ms for a block, 1 ms in reserve, and what does not line up.
-        assert!((60..190).contains(&r.player.delay()), "{ppm}: {}", r.player.delay());
+        // 0.3 ms for a piece, 1.2 ms in reserve, and what does not line up.
+        assert!((60..140).contains(&r.player.delay()), "{ppm}: {}", r.player.delay());
         // In a second near the end nothing jumps, and the level is what the PC sent.
         let end = &r.audio[r.audio.len() - 48_000..];
         let steps = end.windows(2).map(|w| (w[1] - w[0]).abs()).max().unwrap();
@@ -183,6 +183,53 @@ fn a_new_stream_is_no_fault_but_a_break_is() {
 }
 
 #[test]
+fn a_hole_is_filled() {
+    for hz in [220.0, 440.0, 1_000.0, 3_000.0] {
+        for ms in 2..5 {
+            let mut r = Rig::new(-60.0, hz, 0.1);
+            r.run(5.0);
+            let whole = noise(&r.audio[r.audio.len() - 4_800..]);
+            r.audio.clear();
+            r.pc.pause(f64::from(ms));
+            r.run(0.1);
+            assert_eq!(r.player.gaps(), 1);
+            let quietest = r.audio.chunks(240).map(common::peak).min().unwrap();
+            assert!(quietest > 19_000, "{hz} {ms}: {quietest}");
+            assert!(noise(&r.audio) < whole.max(-45.0), "{hz} {ms}: {} {whole}", noise(&r.audio));
+        }
+    }
+}
+
+#[test]
+fn trouble_is_forgotten() {
+    let mut r = Rig::new(-60.0, 440.0, 0.1);
+    r.run(10.0);
+    let before = r.player.delay();
+    for _ in 0..10 {
+        r.pc.pause(4.0);
+        r.run(2.0);
+    }
+    assert!(r.player.delay() > before + 50);
+    r.run(250.0);
+    assert!(r.player.delay() < before + 20, "{} {before}", r.player.delay());
+}
+
+#[test]
+fn a_closed_stream_ends_at_once() {
+    let mut r = Rig::new(-60.0, 440.0, 0.1);
+    r.run(2.0);
+    r.pc.pause(1e9);
+    r.session += 1;
+    let mut pieces = 0;
+    while r.piece() {
+        pieces += 1;
+    }
+    // What was waiting, and the fade. Nothing is played twice before that.
+    assert!(pieces < 16, "{pieces}");
+    assert_eq!(r.player.gaps(), 0);
+}
+
+#[test]
 fn a_burst_does_not_leave_the_sound_behind() {
     let mut r = Rig::new(0.0, 440.0, 0.0);
     r.run(5.0);
@@ -194,6 +241,47 @@ fn a_burst_does_not_leave_the_sound_behind() {
     r.run(1.0);
     assert!(r.player.playing() && r.longest < QUEUE);
     assert!(r.player.delay() < before + 60, "{} {before}", r.player.delay());
+}
+
+#[test]
+fn a_packet_may_be_a_millisecond_late() {
+    let mut r = Rig::new(-60.0, 440.0, 1.0);
+    for _ in 0..60 {
+        r.run(10.0);
+        r.audio.clear();
+    }
+    assert!(r.player.playing() && r.player.gaps() == 0 && r.player.delay() < 200, "{}", r.player.delay());
+}
+
+#[test]
+fn the_harshest_sound_does_not_overflow() {
+    // As loud as it goes, up and down with every sample, and now and then the same way twice: halfway between
+    // two samples the filter then makes nearly twice as much of it.
+    let mut r = Rig::new(0.0, 440.0, 0.0);
+    let (mut random, mut loudest, mut sample) = (Random(5), 0, i16::MAX);
+    for piece in 0..120_000 {
+        for _ in 0..PIECE_FRAMES + usize::from(piece % 160 == 0) {
+            if random.below(12) != 0 {
+                sample = -sample;
+            }
+            r.pc.queue.push(sample);
+        }
+        let mut out = [0; PIECE_FRAMES];
+        r.player.render(&mut r.input, 1, &mut out);
+        loudest = out.iter().fold(loudest, |l, s| l.max(s.abs()));
+    }
+    assert!((60_000..1 << 16).contains(&loudest), "{loudest}");
+}
+
+#[test]
+fn a_stream_too_short_to_be_played_leaves_nothing_behind() {
+    let mut r = Rig::new(0.0, 440.0, 0.0);
+    r.run(0.002);
+    assert!(!r.player.playing() && r.input.waiting() > 0);
+    r.pc.pause(1e9);
+    r.session += 1; // closed
+    r.run(0.1);
+    assert_eq!(r.input.waiting(), 0);
 }
 
 #[test]
@@ -225,9 +313,14 @@ fn goes_through_volume_and_limiter_like_the_rest() {
         rig.send(SynthEvent::Volume(volume));
         let mut peak = 0;
         for block in 0..750 {
-            let line: Bus = std::array::from_fn(|i| tone(block * BLOCK_FRAMES + i, level));
+            let mut dry: Bus = [0; BLOCK_FRAMES];
+            rig.synth.mix(&mut dry, |_| {});
             let mut out = [0; BLOCK_FRAMES];
-            rig.synth.render_with(Some(&line), &mut out);
+            for (i, out) in out.as_chunks_mut::<PIECE_FRAMES>().0.iter_mut().enumerate() {
+                let at = (block * 4 + i) * PIECE_FRAMES;
+                let mut line = std::array::from_fn(|i| tone(at + i, level));
+                rig.synth.master().piece(&mut line, out);
+            }
             if block > 600 {
                 peak = out.iter().fold(peak, |p, s| p.max(s.abs()));
             }
@@ -236,4 +329,31 @@ fn goes_through_volume_and_limiter_like_the_rest() {
     }
     assert!((peaks[0] - 10_000).abs() < 200, "{peaks:?}");
     assert!(peaks[1] > 21_000 && peaks[1] <= 23_000, "{peaks:?}");
+}
+
+#[test]
+fn pieces_sound_like_whole_blocks() {
+    // The same music through both paths, first below the limiter and then well into it.
+    for (volume, most) in [(40, 0), (100, 1_500)] {
+        let mut rigs = [(); 2].map(|()| common::Rig::new(Sound::Organ, volume));
+        for (step, note) in [48, 55, 60, 64, 67, 72].into_iter().enumerate() {
+            for rig in &mut rigs {
+                rig.send(SynthEvent::NoteOn { note, source: 1 });
+            }
+            for block in 0..200 {
+                let (mut whole, mut parts) = ([0; BLOCK_FRAMES], [0; BLOCK_FRAMES]);
+                rigs[0].synth.render(&mut whole);
+                let mut dry: Bus = [0; BLOCK_FRAMES];
+                rigs[1].synth.mix(&mut dry, |_| {});
+                for (dry, out) in dry.as_chunks_mut().0.iter_mut().zip(parts.as_chunks_mut().0) {
+                    rigs[1].synth.master().piece(dry, out);
+                }
+                let far = whole.iter().zip(&parts).map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs()).max();
+                if block > 20 {
+                    assert!(far.unwrap() <= most, "{volume} {step} {block}: {far:?}");
+                }
+                assert!(parts.iter().all(|s| i32::from(s.abs()) <= 23_000));
+            }
+        }
+    }
 }

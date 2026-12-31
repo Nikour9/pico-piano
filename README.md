@@ -74,8 +74,8 @@ less than 10, the next start is at 10, so the instrument never seems dead.
   at 48 kHz, with as small a buffer as plays without crackling. The usual Windows path took
   80 ms from key to sound on one PC, a direct one with a buffer of 5 ms (240 samples) 12 ms.
 - To see the delay, press a few keys, each after a moment of silence, and send `i` to the [console](#console): `answer` is the time from
-  the key to the sound. The board's own share is about 4 ms. If `missing` grows, the PC sometimes sent nothing: its buffer is too small.
-  `r` starts both counts afresh.
+  the key to the sound. The board's own share is about 3 ms. If `missing` grows, the PC sometimes sent nothing: its buffer is too small.
+  `gaps` counts the holes this left in the sound. The board fills holes of up to 5 ms, so most go by unnoticed. `r` starts these figures afresh.
 - Windows may make a newly found speaker its default. If the PC falls silent, choose your usual one again in the sound
   settings. Windows remembers that.
 
@@ -143,8 +143,10 @@ cargo run --release -p render -- ../build/piano/rich.bin ../build/piano/demo.txt
 - **Saving never disturbs the sound.** The flash cannot be read while it is written, so a save waits until the audio core
   confirms that it is playing no recording. It takes about 0.2 ms. The slow erasing happens only at power-on.
 - **The PC's sound cannot drift away.** The clocks of PC and board never agree exactly, so the board reads the sound a few
-  millionths faster or slower than it comes, and calculates the samples in between. That holds the queue at about 3 ms for as long
-  as it plays. If a PC is often late, the queue grows by a millisecond at a time until it no longer matters, or until the next program plays.
+  millionths faster or slower than it comes, and calculates the samples in between. That holds the delay from the USB port to the
+  amplifier at about 2 ms for as long as it plays. The sound is made in pieces of 16 samples, each 0.2 ms before its turn.
+- **A PC that skips a few milliseconds is covered for.** The board fills the hole with the sound just before it. If that happens
+  often, the queue grows by a millisecond at a time until it no longer matters, and shrinks again after two quiet minutes.
 - **MIDI out sends the difference** between what should sound and what the PC was told, so a stalled PC cannot leave a note stuck.
 
 | Folder | Contents |

@@ -404,7 +404,8 @@ impl<'a> Piano<'a> {
                     }
                 }
                 (0x80 | 0x90, note) => self.note(note, false, FROM_USB, 0),
-                (0xB0, 64) => self.set_usb_pedal(second >= 64),
+                // Likewise its echo of the hand's pedal. If that program then ends, nobody would lift it.
+                (0xB0, 64) => self.set_usb_pedal(second >= 64 && self.sound != Sound::Pc),
                 (0xB0, 121) => self.set_usb_pedal(false), // reset all controllers
                 (0xB0, 120) => self.let_go_usb(),
                 // All notes off. The mode messages after it mean the same. Never the player's own notes.
@@ -422,7 +423,7 @@ impl<'a> Piano<'a> {
         let heard = self.sound == Sound::Pc && self.usb.speaker_open();
         if heard != self.pc_heard {
             self.pc_heard = heard;
-            self.audio.new_pc_session();
+            self.audio.new_pc_session(heard);
         }
         if !self.usb.speaker_open() {
             self.packet_us = None;
@@ -434,7 +435,11 @@ impl<'a> Piano<'a> {
             // One a millisecond, give or take the time that this loop takes for a turn.
             let now_us = time::now_us();
             if let Some(before_us) = self.packet_us.replace(now_us) {
-                self.missing += (now_us.wrapping_sub(before_us) + 500).saturating_sub(1_000) / 1_000;
+                const PAUSE_US: u32 = 100_000; // a program that stops for a while without closing, or a PC that slept
+                let since_us = now_us.wrapping_sub(before_us);
+                if since_us < PAUSE_US {
+                    self.missing += (since_us + 500).saturating_sub(1_000) / 1_000;
+                }
             }
             if heard {
                 self.audio.send_pc_sound(samples);
@@ -460,7 +465,9 @@ impl AnswerTime {
 
     fn ask(&mut self, time_us: u32) {
         const SILENCE_US: u32 = 200_000;
-        if time_us != 0 && self.asked_us.is_none() && time_us.wrapping_sub(self.loud_us) > SILENCE_US {
+        // Not `time_us`: a packet may have been looked at since.
+        let silent = time::now_us().wrapping_sub(self.loud_us) > SILENCE_US;
+        if time_us != 0 && self.asked_us.is_none() && silent {
             self.asked_us = Some(time_us);
         }
     }
@@ -468,6 +475,8 @@ impl AnswerTime {
     fn listen(&mut self, samples: &[i16]) {
         const PATIENCE_US: u32 = 1_000_000;
         let now_us = time::now_us();
+        // First: the speaker may have been closed since that key.
+        self.asked_us.take_if(|asked_us| now_us.wrapping_sub(*asked_us) > PATIENCE_US);
         if samples.iter().any(|s| s.unsigned_abs() > Self::LOUD) {
             self.loud_us = now_us;
             if let Some(asked_us) = self.asked_us.take() {
@@ -475,7 +484,5 @@ impl AnswerTime {
                 self.longest_us = self.longest_us.max(self.last_us);
             }
         }
-        // It plays nothing for this key.
-        self.asked_us.take_if(|asked_us| now_us.wrapping_sub(*asked_us) > PATIENCE_US);
     }
 }

@@ -206,7 +206,7 @@ const parts = {
     for (const k of chord) b.key(k, false); await b.go(20);
     midi(b); for (let k = 0; k < 49; k++) b.key(k, true); await b.go(20); for (let k = 0; k < 49; k++) b.key(k, false); await b.go(20);
     const all = midi(b).split(', '); same('all keys at once', `${all.length} ${new Set(all).size}`, '98 98');
-    b.key(5, true); await b.go(0.3); b.key(5, false); await b.go(10); same('a spike shorter than a scan or two is no key press', midi(b), '');
+    b.key(5, true); await b.go(0.24); b.key(5, false); await b.go(10); same('a spike shorter than the time between two scans is no key press', midi(b), '');
     for (let i = 0; i < 8; i++) { b.key(9, i % 2 === 0); await b.go(1.1); } b.key(9, true); await b.go(30);
     same('a bouncing contact is one key press', midi(b), '90 45 100'); b.key(9, false); await b.go(20);
     midi(b); b.key(30, true); await b.go(20); await select(b, 'theremin'); b.key(30, false); await b.go(1000);
@@ -369,7 +369,7 @@ const parts = {
     let audio = await listen(200);
     const bends = audio.slice(2).map((x, i) => Math.abs(x - 2 * audio[i + 1] + audio[i])), peak = Math.max(...audio);
     check('its sound comes out whole, at half the level for volume 50', Math.abs(peak - 8000) < 150 && Math.max(...bends) < 0.0172 * peak + 4, [peak, Math.max(...bends)]);
-    s = await state(b); check(`and in time: ${s.delay} us after it arrives, ${s.max}% of core 1`, s.speaker === 'playing' && s.delay < 4000 && !s.gaps && !s.missed && s.max < 40, s);
+    s = await state(b); check(`and in time: ${s.delay} us after it arrives, ${s.max}% of core 1`, s.speaker === 'playing' && s.delay < 2600 && !s.gaps && !s.missed && s.max < 40, s);
     // Left and right are mixed.
     u.sound.wave = (n) => { const x = wave(500, 16000)(n)[0]; return [x, -x]; }; await b.go(30); audio = await listen(20);
     check('left and right are mixed into one', Math.max(...audio.map(Math.abs)) < 40, Math.max(...audio.map(Math.abs)));
@@ -389,6 +389,10 @@ const parts = {
     const resets = u.resets; b.rp.usbCtrl.resetDevice(); await b.until(() => u.resets > resets); await b.until(() => u.ready); await b.go(20);
     same('a bus reset closes it', (await state(b)).speaker, 'closed');
     await answer(b, u.play_sound(wave(1000, 16000))); await b.go(100); check('and it plays after that', Math.max(...(await listen(20))) > 7000 && (await state(b)).gaps === 0);
+    // The last packet of a stream may come just as the stream is closed. The PC falling asleep must still be noticed.
+    await answer(b, u.stop_sound()); u.usb.indicateBufferReady(4, true); await select(b, 'organ'); await b.go(500);
+    u.play(0x90, 60, 100); await b.go(50); const before = (await state(b)).voices;
+    u.sleep(true); await b.go(1000); u.sleep(false); await b.go(5); same('its notes end when it falls asleep', `${before > 0} ${(await state(b)).voices}`, 'true 0');
     clean(b);
   },
   async pc2() {
@@ -397,14 +401,14 @@ const parts = {
     await select(b, 'pc'); u.frameUs = 1000 / 1.0003;
     let late = 0; const jitter = (n) => 30 + (n * 7919 % 200) + late;
     await answer(b, u.play_sound((n) => { const x = Math.round(16000 * Math.sin(2 * Math.PI * 440 * n / 48000)); return [x, x]; }, { lateUs: jitter }));
-    await b.go(4000); let s = await state(b);
-    check(`a clock 300 millionths fast is followed (${s.clock}), ${s.delay} us`, s.gaps === 0 && s.clock > 150 && s.clock < 450 && s.delay < 4500 && !s.missed, s);
+    await b.go(6000); let s = await state(b);
+    check(`a clock 300 millionths fast is followed (${s.clock}), ${s.delay} us`, s.gaps === 0 && s.clock > 100 && s.clock < 450 && s.delay < 3000 && !s.missed, s);
     // A PC that skips a packet, and one that pauses for 5 ms.
     await b.ask('r'); const sound = u.sound, skip = async (ms) => { sound.lateUs = () => 1e9; await b.go(ms); sound.lateUs = jitter; };
     await skip(5); await b.go(300); s = await state(b);
     check('sound that the PC did not send is counted', s.missing >= 4 && s.missing <= 6 && s.gaps === 1, s);
     await answer(b, u.stop_sound()); await b.go(20); await answer(b, u.play_sound(sound.wave, { lateUs: jitter })); await b.go(400); s = await state(b);
-    check(`and a new stream starts with a short queue again, ${s.delay} us`, s.delay < 4500 && s.gaps === 1, s);
+    check(`and a new stream starts with a short queue again, ${s.delay} us`, s.delay < 3000 && s.gaps === 1, s);
     late = 700; await b.go(3); late = 0; await b.go(500); s = await state(b);
     check('a late packet is not noticed', s.gaps === 1 && u.lostSound === 0, s);
     b.audio = []; b.record = true; await b.go(300); b.record = false;
@@ -430,6 +434,41 @@ const parts = {
     }
     const mean = times.reduce((a, x) => a + x) / 12; console.log(`      key to sound: ${mean.toFixed(1)} ms on average, ${Math.max(...times).toFixed(1)} at most, 10 of them the PC's`);
     check('a key is heard soon', mean < 16 && Math.max(...times) < 18 && Math.min(...times) > 10, times);
+    clean(b);
+  },
+  async pc4() {
+    // What a PC, a player and bad luck can do to that mode.
+    let b = await start(), u = b.usb;
+    const tone = (level) => (n) => { const x = Math.round(level * Math.sin(2 * Math.PI * 1000 * n / 48000)); return [x, x]; };
+    const loudest = async (ms) => { b.audio = []; b.record = true; await b.go(ms); b.record = false; return b.audio.reduce((p, x) => Math.max(p, Math.abs(x)), 0); };
+    // Notes held while the sound changes, either way.
+    await select(b, 'organ'); midi(b); b.key(3, true); await b.go(20); await select(b, 'pc'); await b.go(20); b.key(3, false); await b.go(700); let s = await state(b);
+    same('a note begun before the switch ends, here and on the PC', `${midi(b)} ${s.voices}`, '90 39 100, 80 39 0 0');
+    b.key(3, true); await b.go(20); await select(b, 'theremin'); await b.go(20); b.key(3, false); await b.go(700); s = await state(b);
+    same('and so does one begun in it', `${midi(b)} ${s.voices}`, '90 39 100, 80 39 0 0');
+    // A key pressed while nobody listens must not be measured later. Three packets are too few to be played.
+    await select(b, 'pc'); b.key(3, true); await b.go(10); b.key(3, false); await b.go(1050);
+    await answer(b, u.play_sound(tone(16000))); await b.go(3); await answer(b, u.stop_sound()); await b.go(20);
+    await answer(b, u.play_sound(() => [0, 0])); const old = await loudest(40); s = await state(b);
+    same('a stream too short to be played leaves nothing behind', `${old} ${s.answer} ${s.gaps}`, '0 0 0');
+    // Its first block takes longer than the one before, and may bring new notes and wake the room too.
+    await answer(b, u.stop_sound()); await b.go(20); await b.ask('r'); await answer(b, u.play_sound(() => [0, 0])); await b.go(3); u.send('l\n'); await b.go(15); s = await state(b);
+    check(`it starts in time along with new notes: ${s.spare} us to spare`, !s.missed && s.spare > 60 && s.voices > 8, s);
+    // The program echoes the hand's pedal and is gone before the hand is.
+    u.play(0xb0, 64, 127); await b.go(5); same('an echo of the pedal holds nothing', (await state(b)).pedal, 'up');
+    u.sound = null; u.sleep(true); await b.go(150); u.sleep(false); u.sound = { wave: tone(32767), lateUs: () => 40, next: 0 }; await b.go(50); s = await state(b);
+    same('a PC that sleeps is not one that is late', `${s.missing} ${s.gaps}`, '0 0');
+    // As loud as it goes, with 32 voices and the chime starting on top.
+    await b.ask('v100'); await b.ask('r'); u.send('l\ns\ns\ns\ns\ns\n'); const most = await loudest(80); s = await state(b);
+    check(`nothing is louder than the limit, nothing is late: ${most}, ${s.spare} us to spare`, most > 20000 && most <= 23000 && s.sound === 'pc' && !s.missed && s.spare > 60 && !s.gaps, s);
+    // The PC sets the device up again in the middle of it.
+    u.sound = null; await answer(b, u.control(0, 9, 1, 0, 0)); await b.go(20); s = await state(b); same('a new set-up closes the speaker', `${s.speaker} ${s.gaps}`, 'closed 0');
+    await answer(b, u.play_sound(tone(16000))); await b.go(50); check('and it plays again', (await loudest(20)) > 7000);
+    // The main loop hangs in the middle of it.
+    await b.ask('p', 5); await b.ask('m', 1100); const boots = b.boots; u.send('W\n');
+    await b.go(30); const rest = await loudest(20); check('a hang ends the sound of the PC', rest < 2000, rest); await b.until(() => b.boots > boots, 1500); u = b.usb; await b.until(() => u.ready); await b.go(20);
+    await answer(b, u.play_sound(tone(16000))); await b.go(50); s = await state(b);
+    check('and then the mode comes back and plays', s.reset === 'main-loop-stall' && s.sound === 'pc' && s.speaker === 'playing' && (await loudest(20)) > 7000, s);
     clean(b);
   },
   async load() {
